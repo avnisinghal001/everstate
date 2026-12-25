@@ -286,3 +286,10 @@ class DeletionReceipt:
     memory_ids: tuple[str, ...]
     planes: Mapping[str, int]        # plane name -> items removed (store, index, cache, ...)
     ts: float = field(default_factory=time.time)
+    # Planes whose cleanup could not be confirmed (e.g. the cache was unreachable). Empty means
+    # every plane was cleaned; anything listed here is reported, never silently counted as done.
+    incomplete: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        return not self.incomplete

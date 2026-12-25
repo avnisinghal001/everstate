@@ -104,7 +104,12 @@ function MemoryDetail({ memory, onClose, onChanged, onEdit }: { memory: Memory |
     try {
       const receipt = await api.memories.forget([memory.id]);
       const planes = Object.entries(receipt.planes).map(([k, v]) => `${k} ${v}`).join(" · ");
-      toast("success", `Deleted ${receipt.deleted.length} version(s)`, planes);
+      if (receipt.incomplete.length) {
+        toast("error", `Deleted ${receipt.deleted.length} version(s); cleanup incomplete`,
+          `Could not confirm: ${receipt.incomplete.join(", ")}. The memory is gone from storage; cached copies expire on their own. ${planes}`);
+      } else {
+        toast("success", `Deleted ${receipt.deleted.length} version(s)`, planes);
+      }
       setConfirm(false);
       onChanged();
       onClose();

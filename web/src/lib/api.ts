@@ -118,7 +118,8 @@ export const api = {
     remember: (body: RememberInput) =>
       post<{ memory: Memory; requires_review: boolean; reason: string }>("/api/v2/memories", body),
     history: (id: string) => request<{ versions: Memory[] }>(`/api/v2/memories/${enc(id)}/history`),
-    forget: (ids: string[]) => post<{ deleted: string[]; planes: Record<string, number> }>("/api/v2/memories/delete", { ids }),
+    forget: (ids: string[]) =>
+      post<{ deleted: string[]; planes: Record<string, number>; incomplete: string[] }>("/api/v2/memories/delete", { ids }),
     feedback: (memory_ids: string[], helpful: boolean) => post<{ updated: string[] }>("/api/v2/feedback", { memory_ids, helpful }),
     export: () => request<{ format: string; memories: Array<Record<string, unknown>> }>("/api/v2/export"),
     import: (memories: Array<Record<string, unknown>>) =>

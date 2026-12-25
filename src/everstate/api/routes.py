@@ -213,7 +213,8 @@ async def history(memory_id: str, request: Request) -> Any:
 @router.post("/memories/delete")
 async def forget(body: IdsBody, request: Request) -> Any:
     receipt = await service(request).forget(body.ids)
-    return {"deleted": list(receipt.memory_ids), "planes": dict(receipt.planes)}
+    return {"deleted": list(receipt.memory_ids), "planes": dict(receipt.planes),
+            "incomplete": list(receipt.incomplete)}
 
 
 @router.post("/recall")

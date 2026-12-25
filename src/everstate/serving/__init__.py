@@ -93,6 +93,18 @@ class SafeCache:
                     await asyncio.sleep(0.05 * (attempt + 1))
         return False
 
+    async def delete_reliably(self, *keys: str, attempts: int = 3) -> int | None:
+        """For deletes whose loss matters (removing deleted content's vectors): retry briefly,
+        return the number removed, or None if the cache could not be reached."""
+        for attempt in range(attempts):
+            try:
+                return await self.inner.delete(*keys)
+            except Exception as exc:  # noqa: BLE001
+                self._failed("delete", exc)
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+        return None
+
     async def delete(self, *keys: str) -> int:
         try:
             return await self.inner.delete(*keys)
@@ -145,10 +157,14 @@ class CachedEmbedder:
                 await self._cache.set(self.key(texts[i], task), to_float32_bytes(vec), ttl_seconds=self._ttl)
         return [v for v in out if v is not None]
 
-    async def forget(self, texts: Sequence[str]) -> int:
-        """Drop cached vectors for deleted content (both task types)."""
+    async def forget(self, texts: Sequence[str]) -> int | None:
+        """Drop cached vectors for deleted content (both task types). Returns how many were
+        removed, or None if the cache could not be reached (so callers can report it)."""
         keys = [self.key(t, task) for t in texts for task in EmbedTask]
-        return await self._cache.delete(*keys) if keys else 0
+        if not keys:
+            return 0
+        reliable = getattr(self._cache, "delete_reliably", None)
+        return await reliable(*keys) if reliable else await self._cache.delete(*keys)
 
     async def health(self) -> Mapping[str, Any]:
         inner = getattr(self.inner, "health", None)
