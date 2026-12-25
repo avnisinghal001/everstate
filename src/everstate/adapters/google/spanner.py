@@ -96,7 +96,7 @@ def ddl(table: str = "EverstateMemories", vector_index: str = "EverstateMemories
   Kind STRING(32) NOT NULL,
   Id STRING(128) NOT NULL,
   Doc JSON NOT NULL,
-  UpdatedAt TIMESTAMP NOT NULL,
+  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
 ) PRIMARY KEY (TenantId, Kind, Id)""",
     ]
     if ann:

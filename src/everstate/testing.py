@@ -30,15 +30,19 @@ def _tenant() -> str:
     return f"contract-{uuid.uuid4().hex[:10]}"
 
 
+def _embedding(dimensions: int) -> list[float]:
+    return [0.1, 0.2, 0.3] + [0.0] * max(0, dimensions - 3) if dimensions >= 3 else [0.1] * dimensions
+
+
 def _memory(tenant: str, key: str, content: str, *, scope: str = "user:u1", status=MemoryStatus.ACTIVE,
-            expires_at: float | None = None, updated_at: float | None = None) -> Memory:
+            expires_at: float | None = None, updated_at: float | None = None, dimensions: int = 3) -> Memory:
     m = Memory(tenant_id=tenant, scope=Scope.parse(scope), kind=MemoryKind.FACT, key=key, content=content,
-               provenance=Provenance("contract", "tester"), status=status, embedding=[0.1, 0.2, 0.3],
+               provenance=Provenance("contract", "tester"), status=status, embedding=_embedding(dimensions),
                expires_at=expires_at)
     return m.evolve(updated_at=updated_at) if updated_at else m
 
 
-async def check_store(store: MemoryStore) -> None:
+async def check_store(store: MemoryStore, *, dimensions: int = 3) -> None:
     """MemoryStore contract.
 
     1. put/get round-trips every field (embedding included) and preserves id order
@@ -49,11 +53,11 @@ async def check_store(store: MemoryStore) -> None:
     6. delete returns the number of rows that actually existed
     """
     t, other = _tenant(), _tenant()
-    a = _memory(t, "k1", "alpha", updated_at=time.time() - 10)
-    b = _memory(t, "k2", "beta", scope="org:o1")
-    c = _memory(t, "k1", "gamma", status=MemoryStatus.PROPOSED)
+    a = _memory(t, "k1", "alpha", updated_at=time.time() - 10, dimensions=dimensions)
+    b = _memory(t, "k2", "beta", scope="org:o1", dimensions=dimensions)
+    c = _memory(t, "k1", "gamma", status=MemoryStatus.PROPOSED, dimensions=dimensions)
     await store.put_many([a, b, c])
-    await store.put(_memory(other, "k1", "foreign"))
+    await store.put(_memory(other, "k1", "foreign", dimensions=dimensions))
 
     got = await store.get_many(t, [b.id, a.id])
     assert [m.id for m in got] == [b.id, a.id], "get_many must preserve requested id order"
@@ -75,7 +79,7 @@ async def check_store(store: MemoryStore) -> None:
     (a2,) = await store.get_many(t, [a.id])
     assert a2.status is MemoryStatus.SUPERSEDED, "put with existing id must replace the row"
 
-    gone = _memory(t, "k3", "expired", expires_at=time.time() - 1)
+    gone = _memory(t, "k3", "expired", expires_at=time.time() - 1, dimensions=dimensions)
     await store.put(gone)
     assert await store.get_many(t, [gone.id]) == [], "expired rows must not be returned"
 
@@ -176,7 +180,7 @@ async def check_events(log: EventLog) -> None:
     assert e1.id not in {e.id for e in await log.read(t)}
 
 
-async def check_store_concurrency(store: MemoryStore, *, writers: int = 12) -> None:
+async def check_store_concurrency(store: MemoryStore, *, writers: int = 12, dimensions: int = 3) -> None:
     """MemoryStore atomicity contract.
 
     1. N concurrent write_versioned calls for one (tenant, scope, key) leave exactly one ACTIVE
@@ -188,7 +192,7 @@ async def check_store_concurrency(store: MemoryStore, *, writers: int = 12) -> N
     t = _tenant()
 
     def mem(content: str, status: MemoryStatus = MemoryStatus.ACTIVE) -> Memory:
-        return _memory(t, "editor", content, status=status)
+        return _memory(t, "editor", content, status=status, dimensions=dimensions)
 
     results = await asyncio.gather(*(store.write_versioned(mem(f"editor v{i}")) for i in range(writers)))
     rows = await store.find(t, key="editor", limit=1000)
@@ -215,7 +219,7 @@ async def check_store_concurrency(store: MemoryStore, *, writers: int = 12) -> N
     else:
         raise AssertionError("promoting twice must raise Conflict")
 
-    counter = _memory(t, "counter", "feedback target")
+    counter = _memory(t, "counter", "feedback target", dimensions=dimensions)
     await store.put(counter)
 
     def bump(m: Memory) -> Memory:
