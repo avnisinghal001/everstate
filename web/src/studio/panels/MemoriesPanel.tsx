@@ -267,7 +267,7 @@ export function MemoriesPanel({ onChange }: PanelProps) {
           <details className="surface" key={scope} open>
             <summary style={{ display: "flex", alignItems: "center", gap: 9, padding: "13px 15px", cursor: "pointer", listStyle: "none" }}>
               <ScopeTag scope={scope} />
-              <span className="muted" style={{ fontSize: "var(--text-caption-1)" }}>{items.length} memories</span>
+              <span className="muted" style={{ fontSize: "var(--text-caption-1)" }}>{items.length} {items.length === 1 ? "memory" : "memories"}</span>
             </summary>
             <div className="surface-body stack">
               {items.map((m) => <MemoryCard key={m.id} memory={m} onOpen={() => setSelected(m)} />)}
