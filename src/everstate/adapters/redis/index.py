@@ -83,10 +83,24 @@ class _QueryEngine:
             "FT.SEARCH", self._k.search_index(), query, "PARAMS", 2, "vec", to_float32_bytes(vector),
             "SORTBY", "dist", "RETURN", 1, "dist", "LIMIT", 0, k, "DIALECT", 2,
         )
+        return self._parse(raw)
+
+    @staticmethod
+    def _parse(raw: Any) -> list[Hit]:
+        def s(x: Any) -> str:
+            return x.decode() if isinstance(x, bytes) else str(x)
+
         hits: list[Hit] = []
+        if isinstance(raw, dict):   # RESP3 / redis-py >= 8 parsed map: {results: [{id, extra_attributes}]}
+            for row in raw.get(b"results", raw.get("results", [])):
+                attrs = row.get(b"extra_attributes", row.get("extra_attributes", {})) or {}
+                dist = attrs.get(b"dist", attrs.get("dist"))
+                doc_key = s(row.get(b"id", row.get("id")))
+                hits.append(Hit(doc_key.rsplit(":", 1)[-1], 1.0 - float(dist if dist is not None else 1.0)))
+            return hits
         # RESP2 layout: [total, key1, [field, value], key2, [...], ...]
         for i in range(1, len(raw), 2):
-            doc_key = raw[i].decode() if isinstance(raw[i], bytes) else str(raw[i])
+            doc_key = s(raw[i])
             fields = raw[i + 1]
             dist = float(fields[fields.index(b"dist") + 1]) if b"dist" in fields else 1.0
             hits.append(Hit(doc_key.rsplit(":", 1)[-1], 1.0 - dist))

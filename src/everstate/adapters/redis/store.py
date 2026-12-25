@@ -5,21 +5,34 @@ Layout per tenant (all keys share the `{tenant}` hash tag):
     es:z:{t}         ZSET  id -> updated_at              (newest-first listing)
     es:k:{t}:<key>   SET   ids sharing a canonical key   (arbitration / supersession lookups)
 Session-scope memories get PEXPIREAT so working memory evaporates on its own.
+
+Atomicity: write_versioned and update_many use optimistic transactions (WATCH the
+by-key set and the rows read, then MULTI/EXEC; retry on WatchError). Every key of a
+tenant shares the `{tenant}` hash tag, so the transaction is single-slot in cluster mode.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping, Sequence
+import logging
+from typing import Any, Callable, Mapping, Sequence
 
-from everstate.domain import Memory, MemoryKind, MemoryStatus, Scope
-
+from everstate.domain import (
+    Conflict, Memory, MemoryKind, MemoryStatus, Scope, VersionedWrite, plan_versioned_write,
+)
 from everstate.vectors import from_float32_bytes, to_float32_bytes
 
 from .client import Keys, scope_tag, shared_client, tenant_tag
 
+try:
+    from redis.exceptions import WatchError
+except ImportError:  # pragma: no cover - redis is a core dependency
+    WatchError = Exception  # type: ignore[assignment,misc]
+
+log = logging.getLogger("everstate.redis.store")
 _SCAN_BATCH = 200
 _SCAN_CAP = 5_000
+_TX_RETRIES = 50
 
 
 class RedisMemoryStore:
@@ -59,6 +72,16 @@ class RedisMemoryStore:
                 self._write(pipe, m)
             await pipe.execute()
 
+    @staticmethod
+    def _decode(doc: bytes | None, emb: bytes | None) -> Memory | None:
+        if not doc:
+            return None
+        data = json.loads(doc)
+        if emb:
+            data["embedding"] = from_float32_bytes(emb)
+        m = Memory.from_dict(data)
+        return None if m.expired else m
+
     async def get_many(self, tenant_id: str, ids: Sequence[str]) -> list[Memory]:
         if not ids:
             return []
@@ -66,16 +89,66 @@ class RedisMemoryStore:
             for i in ids:
                 pipe.hmget(self._k.memory(tenant_id, i), ["doc", "emb"])
             rows = await pipe.execute()
-        out = []
-        for doc, emb in rows:
-            if doc:
-                data = json.loads(doc)
-                if emb:
-                    data["embedding"] = from_float32_bytes(emb)
-                m = Memory.from_dict(data)
-                if not m.expired:
-                    out.append(m)
+        return [m for doc, emb in rows if (m := self._decode(doc, emb)) is not None]
+
+    async def _read_watched(self, pipe: Any, tenant_id: str, ids: Sequence[str]) -> dict[str, Memory]:
+        """Read rows on a pipeline in immediate (WATCH) mode."""
+        out: dict[str, Memory] = {}
+        for i in ids:
+            doc, emb = await pipe.hmget(self._k.memory(tenant_id, i), ["doc", "emb"])
+            m = self._decode(doc, emb)
+            if m is not None:
+                out[i] = m
         return out
+
+    async def write_versioned(self, memory: Memory, *, expect: MemoryStatus | None = None) -> VersionedWrite:
+        t = memory.tenant_id
+        by_key = self._k.by_key(t, memory.key)
+        for _ in range(_TX_RETRIES):
+            async with self._r.pipeline(transaction=True) as pipe:
+                try:
+                    await pipe.watch(by_key, self._k.memory(t, memory.id))
+                    ids = [i.decode() for i in await pipe.smembers(by_key)]
+                    if ids:
+                        await pipe.watch(*[self._k.memory(t, i) for i in ids])
+                    rows = await self._read_watched(pipe, t, list(dict.fromkeys([*ids, memory.id])))
+                    current = rows.get(memory.id)
+                    active = [m for m in rows.values()
+                              if m.scope == memory.scope and m.key == memory.key and m.status is MemoryStatus.ACTIVE]
+                    outcome, writes = plan_versioned_write(memory, active, current, expect)
+                    pipe.multi()
+                    for m in writes:
+                        self._write(pipe, m)
+                    await pipe.execute()
+                    return outcome
+                except WatchError:
+                    continue
+        raise Conflict(f"write_versioned for key {memory.key!r} kept losing races; retry later")
+
+    async def update_many(self, tenant_id: str, ids: Sequence[str],
+                          fn: Callable[[Memory], Memory | None]) -> list[Memory]:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return []
+        for _ in range(_TX_RETRIES):
+            async with self._r.pipeline(transaction=True) as pipe:
+                try:
+                    await pipe.watch(*[self._k.memory(tenant_id, i) for i in ids])
+                    rows = await self._read_watched(pipe, tenant_id, ids)
+                    changed = []
+                    for i in ids:
+                        if i in rows and (new := fn(rows[i])) is not None:
+                            if new.id != i or new.tenant_id != tenant_id:
+                                raise ValueError("update_many must not change id or tenant")
+                            changed.append(new)
+                    pipe.multi()
+                    for m in changed:
+                        self._write(pipe, m)
+                    await pipe.execute()
+                    return changed
+                except WatchError:
+                    continue
+        raise Conflict("update_many kept losing races; retry later")
 
     async def find(
         self,
@@ -134,7 +207,7 @@ class RedisMemoryStore:
 
     async def health(self) -> Mapping[str, Any]:
         try:
-            return {"ok": bool(await self._r.ping()), "backend": "redis"}
+            return {"ok": bool(await self._r.ping()), "backend": "redis", "atomic": "watch/multi"}
         except Exception as exc:  # pragma: no cover - network
             return {"ok": False, "backend": "redis", "error": str(exc)}
 

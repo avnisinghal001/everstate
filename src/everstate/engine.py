@@ -1,4 +1,4 @@
-"""Everstate: the public API.
+"""Everstate: the engine API (trusted, tenant-bound).
 
     async with Everstate.from_env() as es:
         await es.remember(tenant, actor, scope=Scope.parse("user:ada"), key="favorite_language",
@@ -6,37 +6,46 @@
         result = await es.recall(tenant, "what language should I use?", scopes=es.scopes(user="ada"))
         prompt_context = result.context_block()
 
+The engine trusts its caller for *who* is acting: it enforces tenant boundaries and the
+memory lifecycle, not per-user permissions. Untrusted callers (HTTP, MCP, agent tools) go
+through `everstate.service.MemoryService`, which authorizes every call first.
+
 Lifecycle of knowledge
 ----------------------
 observe()       append raw activity (chat turns, tool calls) to the event log
-remember()      write a memory directly (API, connectors, explicit "remember this")
-consolidate()   Dream cycle: events -> grounded, gated PROPOSED memories (quarantine)
-promote()       a person/policy accepts proposals -> ACTIVE, superseding older versions
+remember()      write a memory directly; atomic supersession of older versions
+consolidate()   Dream cycle: a user's events -> grounded, gated PROPOSED memories (quarantine)
+promote()       accept proposals -> ACTIVE, superseding older versions (atomic, once only)
+reject()        close proposals without making them recallable
 recall()        ranked, scope-arbitrated retrieval with an explanation trace
 feedback()      outcome signal -> per-memory utility posterior that re-weights recall
-forget()        delete from store, index and caches, with a receipt
-end_session()   consolidate a session's activity, then let its working memory expire
+forget()        delete a memory, its older versions, its source events and cached vectors
+end_session()   consolidate a session's activity; its working memory expires on its own
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from typing import Any, Mapping, Sequence
 
 from everstate.config import Settings
 from everstate.container import build_runtime
 from everstate.domain import (
-    DeletionReceipt, Event, Memory, MemoryKind, MemoryStatus, NotFound, Provenance, RecallQuery,
+    Conflict, DeletionReceipt, Event, Memory, MemoryKind, MemoryStatus, NotFound, Provenance, RecallQuery,
     RecallResult, Scope, ScopeLevel, ScoredMemory, Suppressed, TenantViolation,
 )
 from everstate.pipeline import (
     ConsolidationState, Pipeline, RecallState, RememberState, build_consolidation_pipeline,
     build_recall_pipeline, build_remember_pipeline,
 )
+from everstate.pipeline.consolidate import CONSOLIDATION_EVENT, SYSTEM_PROMPT
 from everstate.ports import IndexEntry
 from everstate.runtime import Runtime, dumps
+
+log = logging.getLogger("everstate.engine")
 
 
 class Everstate:
@@ -82,9 +91,13 @@ class Everstate:
     def describe(self) -> dict[str, Any]:
         return {
             "adapters": self.rt.settings.describe(),
+            "ephemeral": self.rt.settings.ephemeral_ports(),
             "embedding": {"model": self.rt.embedder.model_id, "dimensions": self.rt.embedder.dimensions},
             "llm": self.rt.llm.model_id,
             "pipelines": [p.describe() for p in (self._remember, self._recall, self._consolidate)],
+            "consolidation_prompt": SYSTEM_PROMPT,
+            "recall_weights": self.rt.settings.recall.model_dump(
+                include={"w_similarity", "w_recency", "w_confidence", "w_utility", "half_life_days", "min_similarity"}),
         }
 
     # ------------------------------------------------------------------ helpers
@@ -99,6 +112,21 @@ class Everstate:
     def _guard(tenant_id: str, memories: Sequence[Memory]) -> None:
         if any(m.tenant_id != tenant_id for m in memories):
             raise TenantViolation("memory belongs to a different tenant")
+
+    async def _append(self, event: Event) -> None:
+        """Audit events must not turn a committed write into a reported failure."""
+        try:
+            await self.rt.events.append(event)
+        except Exception:  # noqa: BLE001
+            log.exception("could not append %s event", event.kind)
+
+    async def _run_remember(self, tenant_id: str, state: RememberState) -> RememberState:
+        try:
+            return await self._remember.run(state)
+        finally:
+            # A failure after a partial commit must still invalidate cached recalls.
+            if state.written or state.superseded:
+                await self.rt.bump_generation(tenant_id)
 
     # ------------------------------------------------------------------ write path
     async def remember(
@@ -123,15 +151,19 @@ class Everstate:
         return stored
 
     async def remember_many(self, tenant_id: str, actor: str, memories: Sequence[Memory]) -> list[Memory]:
+        """Write memories; returns, per input and in order, the stored row or the identical
+        ACTIVE row it deduplicated to."""
         self._guard(tenant_id, memories)
-        state = await self._remember.run(RememberState(rt=self.rt, actor=actor, incoming=list(memories)))
-        by_key = {(m.scope.key, m.key): m for m in [*state.written, *state.duplicates]}
-        return [by_key.get((m.scope.key, m.key.strip()), m) for m in memories]
+        state = await self._run_remember(tenant_id, RememberState(rt=self.rt, actor=actor, incoming=list(memories)))
+        return state.results
 
     async def observe(self, tenant_id: str, actor: str, text: str, *, session_id: str | None = None,
-                      scope: Scope | None = None, **payload: Any) -> Event:
+                      scope: Scope | None = None, role: str = "user", **payload: Any) -> Event:
+        days = self.rt.settings.retention.observation_days
+        now = time.time()
         event = Event(tenant_id=tenant_id, kind="observation", actor=actor, scope=scope, session_id=session_id,
-                      payload={"text": text, **payload})
+                      payload={"text": text, "role": role, **payload}, ts=now,
+                      expires_at=now + days * 86400 if days > 0 else None)
         await self.rt.events.append(event)
         return event
 
@@ -162,7 +194,7 @@ class Everstate:
         )
         if cache_key:
             await self.rt.cache.set(cache_key, self._to_cache(result), ttl_seconds=self.rt.settings.recall.cache_ttl_seconds)
-        await self.rt.events.append(Event(
+        await self._append(Event(
             tenant_id=tenant_id, kind="recall", actor="system",
             payload={"query_sha": hashlib.sha256(text.encode()).hexdigest()[:16],
                      "memory_ids": [m.memory.id for m in result.memories], "latency_ms": result.latency_ms},
@@ -198,58 +230,83 @@ class Everstate:
         )
 
     # ------------------------------------------------------------------ learning loop
-    async def consolidate(self, tenant_id: str, actor: str, *, target: Scope, session_id: str | None = None,
-                          since_ts: float | None = None, min_confidence: float = 0.6) -> ConsolidationState:
+    async def consolidate(self, tenant_id: str, actor: str, *, target: Scope,
+                          session_ids: Sequence[str | None] = (None,),
+                          min_confidence: float = 0.6) -> ConsolidationState:
+        """Turn `actor`'s own observations in `session_ids` into PROPOSED memories for `target`.
+
+        Only events after each session's high-water mark are processed (idempotent retries).
+        The mark advances only after the proposals are stored.
+        """
         state = await self._consolidate.run(ConsolidationState(
-            rt=self.rt, tenant_id=tenant_id, actor=actor, target=target, session_id=session_id,
-            since_ts=since_ts, min_confidence=min_confidence,
+            rt=self.rt, tenant_id=tenant_id, actor=actor, target=target,
+            session_ids=list(session_ids) or [None], min_confidence=min_confidence,
         ))
         if state.proposals:
-            await self.remember_many(tenant_id, actor, state.proposals)
-        await self.rt.events.append(Event(
-            tenant_id=tenant_id, kind="consolidation", actor=actor, scope=target, session_id=session_id,
-            payload={"events": len(state.events), "proposed": [p.id for p in state.proposals],
-                     "rejected": len(state.rejected), "model_id": state.model_id},
-        ))
+            state.proposals = await self.remember_many(tenant_id, actor, state.proposals)
+        for mark in state.high_water.values():
+            if not mark["events"]:
+                continue
+            await self.rt.events.append(Event(
+                tenant_id=tenant_id, kind=CONSOLIDATION_EVENT, actor=actor, scope=target, session_id=mark["session_id"],
+                payload={"high_water_ts": mark["ts"], "tail_ids": mark["tail_ids"], "events": mark["events"],
+                         "proposed": [p.id for p in state.proposals], "rejected": len(state.rejected),
+                         "model_id": state.model_id},
+            ))
         return state
+
+    async def end_session(self, tenant_id: str, actor: str, session_id: str, *, target: Scope,
+                          min_confidence: float = 0.6) -> ConsolidationState:
+        """Consolidate one session's observations into proposals for `target` (e.g. the user)."""
+        return await self.consolidate(tenant_id, actor, target=target, session_ids=[session_id],
+                                      min_confidence=min_confidence)
 
     async def proposals(self, tenant_id: str, *, scopes: Sequence[Scope] | None = None, limit: int = 100) -> list[Memory]:
         return await self.rt.store.find(tenant_id, scopes=scopes, statuses=[MemoryStatus.PROPOSED], limit=limit)
 
     async def promote(self, tenant_id: str, actor: str, ids: Sequence[str]) -> list[Memory]:
+        """Promote PROPOSED memories. Each promotion is atomic and happens at most once: a proposal
+        that was promoted or rejected concurrently is skipped (Conflict if nothing was promoted)."""
         rows = await self.rt.store.get_many(tenant_id, ids)
         self._guard(tenant_id, rows)
         pending = [m for m in rows if m.status is MemoryStatus.PROPOSED]
-        if len(pending) != len(ids):
-            raise NotFound("some ids are not pending proposals")
-        # Same ids re-enter the write path as ACTIVE: reconcile supersedes older versions,
-        # persist overwrites the proposal row in place, index makes them recallable.
+        if not pending:
+            raise NotFound("no pending proposals among the given ids")
         promoted = [m.evolve(status=MemoryStatus.ACTIVE,
                              metadata={**m.metadata, "promoted_by": actor, "promoted_at": time.time()})
                     for m in pending]
-        return await self.remember_many(tenant_id, actor, promoted)
+        state = await self._run_remember(tenant_id, RememberState(rt=self.rt, actor=actor, incoming=promoted,
+                                                                  expect=MemoryStatus.PROPOSED))
+        if state.conflicts and not state.results:
+            raise Conflict("the proposals were already promoted or rejected")
+        return state.results
 
     async def reject(self, tenant_id: str, actor: str, ids: Sequence[str], reason: str = "") -> int:
-        rows = [m for m in await self.rt.store.get_many(tenant_id, ids) if m.status is MemoryStatus.PROPOSED]
-        self._guard(tenant_id, rows)
-        await self.rt.store.put_many([m.evolve(status=MemoryStatus.REJECTED,
-                                               metadata={**m.metadata, "rejected_by": actor, "reason": reason})
-                                      for m in rows])
-        return len(rows)
+        def close(m: Memory) -> Memory | None:
+            if m.status is not MemoryStatus.PROPOSED:
+                return None
+            return m.evolve(status=MemoryStatus.REJECTED,
+                            metadata={**m.metadata, "rejected_by": actor, "reason": reason, "rejected_at": time.time()})
+
+        rejected = await self.rt.store.update_many(tenant_id, ids, close)
+        if rejected:
+            await self._append(Event(tenant_id=tenant_id, kind="proposal.rejected", actor=actor,
+                                     payload={"memory_ids": [m.id for m in rejected], "reason": reason}))
+        return len(rejected)
 
     async def feedback(self, tenant_id: str, actor: str, memory_ids: Sequence[str], *, helpful: bool) -> list[Memory]:
-        rows = await self.rt.store.get_many(tenant_id, memory_ids)
-        self._guard(tenant_id, rows)
-        updated = []
-        for m in rows:
+        field = "helpful" if helpful else "unhelpful"
+
+        def bump(m: Memory) -> Memory:
             u = dict(m.metadata.get("utility") or {})
-            field = "helpful" if helpful else "unhelpful"
             u[field] = int(u.get(field, 0)) + 1
-            updated.append(m.evolve(metadata={**m.metadata, "utility": u}, updated_at=m.updated_at))
-        await self.rt.store.put_many(updated)
-        await self.rt.bump_generation(tenant_id)
-        await self.rt.events.append(Event(tenant_id=tenant_id, kind="feedback", actor=actor,
-                                          payload={"memory_ids": list(memory_ids), "helpful": helpful}))
+            return m.evolve(metadata={**m.metadata, "utility": u}, updated_at=m.updated_at)
+
+        updated = await self.rt.store.update_many(tenant_id, memory_ids, bump)
+        if updated:
+            await self.rt.bump_generation(tenant_id)
+            await self._append(Event(tenant_id=tenant_id, kind="feedback", actor=actor,
+                                     payload={"memory_ids": [m.id for m in updated], "helpful": helpful}))
         return updated
 
     async def research(self, tenant_id: str, actor: str, question: str, *, target: Scope,
@@ -266,9 +323,10 @@ class Everstate:
             for f in findings
         ]
         stored = await self.remember_many(tenant_id, actor, proposals) if proposals else []
-        await self.rt.events.append(Event(tenant_id=tenant_id, kind="research", actor=actor, scope=target,
-                                          payload={"question": question, "proposed": [m.id for m in stored],
-                                                   "sources": [f.source_url for f in findings]}))
+        await self._append(Event(tenant_id=tenant_id, kind="research", actor=actor, scope=target,
+                                 payload={"question_sha": hashlib.sha256(question.encode()).hexdigest()[:16],
+                                          "proposed": [m.id for m in stored],
+                                          "sources": [f.source_url for f in findings]}))
         return stored
 
     async def recall_or_research(self, tenant_id: str, actor: str, text: str, *, scopes: Sequence[Scope],
@@ -279,33 +337,65 @@ class Everstate:
             return result, []
         return result, await self.research(tenant_id, actor, text, target=target)
 
-    # ------------------------------------------------------------------ sessions & deletion
-    async def end_session(self, tenant_id: str, actor: str, session_id: str, *, target: Scope,
-                          min_confidence: float = 0.6) -> ConsolidationState:
-        """Consolidate a session's observations into proposals for `target` (e.g. the user)."""
-        return await self.consolidate(tenant_id, actor, target=target, session_id=session_id,
-                                      min_confidence=min_confidence)
+    # ------------------------------------------------------------------ deletion
+    async def lineage(self, tenant_id: str, rows: Sequence[Memory]) -> list[Memory]:
+        """`rows` plus every older version they supersede (directly or transitively)."""
+        found: dict[str, Memory] = {m.id: m for m in rows}
+        for m in rows:
+            siblings = {s.id: s for s in await self.rt.store.find(tenant_id, scopes=[m.scope], key=m.key, limit=10_000)}
+            cursor = m.supersedes
+            while cursor and cursor in siblings and cursor not in found:
+                found[cursor] = siblings[cursor]
+                cursor = siblings[cursor].supersedes
+        return list(found.values())
 
-    async def forget(self, tenant_id: str, actor: str, ids: Sequence[str]) -> DeletionReceipt:
+    async def forget(self, tenant_id: str, actor: str, ids: Sequence[str], *, cascade: bool = True) -> DeletionReceipt:
+        """Delete memories from every plane we control.
+
+        cascade=True (default) also deletes older versions of each memory, the source events
+        its provenance names, and its cached embedding vectors. The audit trail keeps a
+        content-free tombstone (ids and key hashes only).
+        """
         rows = await self.rt.store.get_many(tenant_id, ids)
         self._guard(tenant_id, rows)
-        planes = {
-            "index": await self.rt.index.delete(tenant_id, list(ids)),
-            "store": await self.rt.store.delete(tenant_id, list(ids)),
-        }
-        await self.rt.bump_generation(tenant_id)
-        planes["recall_cache"] = 1  # generation bump invalidates every cached recall for the tenant
-        await self.rt.events.append(Event(tenant_id=tenant_id, kind="forget", actor=actor,
-                                          payload={"memory_ids": list(ids)}))
-        return DeletionReceipt(tenant_id, tuple(ids), planes)
+        targets = await self.lineage(tenant_id, rows) if cascade else list(rows)
+        all_ids = list(dict.fromkeys([*ids, *(m.id for m in targets)]))
+        planes: dict[str, int] = {}
+        try:
+            planes["index"] = await self.rt.index.delete(tenant_id, all_ids)
+            planes["store"] = await self.rt.store.delete(tenant_id, all_ids)
+            planes["versions"] = max(0, len(targets) - len(rows))
+            if cascade:
+                event_ids = sorted({e for m in targets for e in m.provenance.event_ids})
+                planes["events"] = await self.rt.events.delete(tenant_id, event_ids) if event_ids else 0
+                forget_vectors = getattr(self.rt.embedder, "forget", None)
+                planes["embedding_cache"] = await forget_vectors([m.content for m in targets]) if forget_vectors else 0
+        finally:
+            await self.rt.bump_generation(tenant_id)
+        planes["recall_cache"] = 1  # the generation bump makes every cached recall for the tenant unreachable
+        await self._append(Event(tenant_id=tenant_id, kind="forget", actor=actor, payload={
+            "memory_ids": all_ids,
+            "key_hashes": sorted({hashlib.sha256(m.key.encode()).hexdigest()[:16] for m in targets}),
+            "planes": planes,
+        }))
+        return DeletionReceipt(tenant_id, tuple(m.id for m in targets) or tuple(ids), planes)
+
+    async def forget_session(self, tenant_id: str, actor: str, session_id: str) -> int:
+        """Delete every event `actor` recorded in a session (observations and run markers)."""
+        events = await self.rt.events.read(tenant_id, session_id=session_id, actor=actor, limit=100_000)
+        removed = await self.rt.events.delete(tenant_id, [e.id for e in events]) if events else 0
+        await self._append(Event(tenant_id=tenant_id, kind="forget.session", actor=actor,
+                                 payload={"session_sha": hashlib.sha256(session_id.encode()).hexdigest()[:16],
+                                          "events": removed}))
+        return removed
 
     async def reindex(self, tenant_id: str, *, batch: int = 500) -> int:
-        """Rebuild the vector index (e.g. warming a fresh Redis serving tier) from the store."""
+        """Rebuild the vector index for a tenant from the store (repairs failed index writes)."""
         if self.rt.index.colocated:
             return 0
-        rows = await self.rt.store.find(tenant_id, statuses=[MemoryStatus.ACTIVE], limit=100_000)
+        rows = await self.rt.store.find(tenant_id, statuses=[MemoryStatus.ACTIVE], limit=1_000_000)
         entries = [IndexEntry(m.id, list(m.embedding), m.scope.key, m.kind.value, m.expires_at)
-                   for m in rows if m.embedding is not None]
+                   for m in rows if m.embedding is not None and m.embedding_model == self.rt.embedder.model_id]
         for start in range(0, len(entries), batch):
             await self.rt.index.upsert(tenant_id, entries[start:start + batch])
         return len(entries)

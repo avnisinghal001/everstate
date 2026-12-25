@@ -6,7 +6,7 @@ import pytest
 
 from everstate import Everstate, MemoryKind, Scope, Settings, build_runtime
 from everstate.pipeline import build_recall_pipeline
-from everstate.testing import check_store
+from everstate.testing import check_store, check_store_concurrency
 
 pytestmark = pytest.mark.asyncio
 
@@ -15,6 +15,7 @@ async def test_sqlite_example_store_passes_contract_and_plugs_in(tmp_path, monke
     from examples.sqlite_store import SQLiteMemoryStore
 
     await check_store(SQLiteMemoryStore(":memory:"))
+    await check_store_concurrency(SQLiteMemoryStore(":memory:"))
 
     monkeypatch.setenv("EVERSTATE_SQLITE_PATH", str(tmp_path / "es.db"))
     settings = Settings(profile="local", store="sqlite")
@@ -43,6 +44,7 @@ async def test_custom_stage_inserted_into_recall_pipeline():
     await es.aclose()
 
 
+@pytest.mark.filterwarnings("ignore")
 def test_pipeline_edits_are_immutable():
     base = build_recall_pipeline()
     variant = base.without("arbitrate")

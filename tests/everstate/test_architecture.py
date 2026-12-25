@@ -54,9 +54,21 @@ def test_hashing_embedder_is_stable_across_processes():
 def test_profiles_resolve_every_port():
     for profile in ("local", "redis", "gcp"):
         s = Settings(profile=profile)
-        assert all(s.describe()[p] for p in ("store", "index", "cache", "events", "embedder", "llm"))
-    assert Settings(profile="gcp").serving == "redis"
-    assert Settings(profile="redis", serving="redis").serving == "direct"   # Redis is already the store
+        assert all(s.describe()[p] for p in ("store", "index", "cache", "events", "directory", "embedder", "llm"))
+    assert Settings(profile="gcp").ephemeral_ports() == {}
+    assert set(Settings(profile="local").ephemeral_ports()) == {
+        "store", "index", "cache", "events", "directory", "embedder", "llm"}
+
+
+def test_cloud_run_refuses_ephemeral_adapters():
+    """OPS-01: production must never silently run on in-process adapters."""
+    with pytest.raises(ConfigurationError, match="refusing to start on Cloud Run"):
+        Settings(profile="local").check_deployable({"K_SERVICE": "everstate"})
+    Settings(profile="local").check_deployable({})                                  # laptops are fine
+    Settings(profile="local", allow_ephemeral=True).check_deployable({"K_SERVICE": "x"})   # explicit demo opt-in
+    Settings(profile="gcp").check_deployable({"K_SERVICE": "everstate"})
+    with pytest.raises(ConfigurationError):
+        Settings(profile="gcp", cache="memory").check_deployable({"K_SERVICE": "x"})   # per-instance cache
 
 
 def test_env_overrides_and_aliases():

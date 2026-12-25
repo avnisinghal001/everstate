@@ -84,12 +84,18 @@ class Hydrate:
     name = "hydrate"
 
     async def __call__(self, s: RecallState) -> RecallState:
+        # The store is the authority: a stale or foreign index entry is dropped here, so the
+        # index can only ever under-report, never leak a superseded, deleted or out-of-scope row.
         ids = [h.memory_id for h in s.hits]
         rows = await s.rt.store.get_many(s.query.tenant_id, ids)
         allowed = {sc.key for sc in s.query.scopes}
+        kinds = set(s.query.kinds) if s.query.kinds else None
+        model = s.rt.embedder.model_id
         s.memories = {
             m.id: m for m in rows
-            if m.status is MemoryStatus.ACTIVE and not m.expired and (not allowed or m.scope.key in allowed)
+            if m.status is MemoryStatus.ACTIVE and not m.expired and m.tenant_id == s.query.tenant_id
+            and (not allowed or m.scope.key in allowed) and (kinds is None or m.kind in kinds)
+            and (m.embedding_model is None or m.embedding_model == model)
         }
         return s
 

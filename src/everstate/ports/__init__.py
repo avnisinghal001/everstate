@@ -11,9 +11,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
-from everstate.domain import Event, Hit, Memory, MemoryKind, MemoryStatus, Scope, Vector
+from everstate.domain import Event, Hit, Memory, MemoryKind, MemoryStatus, Scope, Vector, VersionedWrite
 
 
 # --------------------------------------------------------------------------- lifecycle
@@ -103,10 +103,23 @@ class Researcher(Protocol):
 # --------------------------------------------------------------------------- storage
 @runtime_checkable
 class MemoryStore(Protocol):
-    """System of record for memories (tenant-partitioned)."""
+    """System of record for memories (tenant-partitioned).
+
+    Concurrency contract
+      write_versioned  atomically reads the ACTIVE rows for (tenant, scope, key), applies
+                       `everstate.domain.plan_versioned_write` and writes the result. Two
+                       concurrent writers of the same key leave exactly one ACTIVE row.
+      update_many      atomic read-modify-write of rows by id (feedback counters, rejection).
+                       `fn` returns the replacement row or None to leave the row unchanged.
+    `put`/`put_many` are unconditional upserts for imports and tests; the engine's write path
+    goes through `write_versioned`.
+    """
 
     async def put(self, memory: Memory) -> None: ...
     async def put_many(self, memories: Sequence[Memory]) -> None: ...
+    async def write_versioned(self, memory: Memory, *, expect: MemoryStatus | None = None) -> VersionedWrite: ...
+    async def update_many(self, tenant_id: str, ids: Sequence[str],
+                          fn: Callable[[Memory], Memory | None]) -> list[Memory]: ...
     async def get_many(self, tenant_id: str, ids: Sequence[str]) -> list[Memory]: ...
     async def find(
         self,
@@ -158,7 +171,11 @@ class VectorIndex(Protocol):
 # --------------------------------------------------------------------------- cache
 @runtime_checkable
 class Cache(Protocol):
+    """Best-effort cache. Callers treat it as optional: the runtime wraps it so a failing cache
+    degrades to misses instead of failing requests."""
+
     async def get(self, key: str) -> bytes | None: ...
+    async def get_many(self, keys: Sequence[str]) -> list[bytes | None]: ...
     async def set(self, key: str, value: bytes, *, ttl_seconds: int | None = None) -> None: ...
     async def delete(self, *keys: str) -> int: ...
     async def incr(self, key: str) -> int: ...
@@ -167,6 +184,14 @@ class Cache(Protocol):
 # --------------------------------------------------------------------------- events
 @runtime_checkable
 class EventLog(Protocol):
+    """Append-only activity log, tenant-partitioned.
+
+    read() returns matching, unexpired events in chronological order (oldest first). When more
+    than `limit` match, `newest=False` keeps the oldest `limit` (for incremental processing)
+    and `newest=True` keeps the newest `limit` (for "recent activity" views). `since_ts` is
+    exclusive. delete() removes events by id and returns how many existed.
+    """
+
     async def append(self, event: Event) -> None: ...
     async def read(
         self,
@@ -174,11 +199,32 @@ class EventLog(Protocol):
         *,
         kinds: Sequence[str] | None = None,
         since_ts: float | None = None,
+        session_id: str | None = None,
+        actor: str | None = None,
         limit: int = 1000,
+        newest: bool = False,
     ) -> list[Event]: ...
+    async def delete(self, tenant_id: str, ids: Sequence[str]) -> int: ...
+
+
+# --------------------------------------------------------------------------- directory
+@runtime_checkable
+class Directory(Protocol):
+    """Small JSON document store for authorization facts (teams, agents, API keys).
+
+    `update` is an atomic read-modify-write: `fn` receives the current document (or None) and
+    returns the new one, or None to delete it.
+    """
+
+    async def get(self, tenant_id: str, kind: str, ident: str) -> dict[str, Any] | None: ...
+    async def list(self, tenant_id: str, kind: str, *, limit: int = 1000) -> list[dict[str, Any]]: ...
+    async def put(self, tenant_id: str, kind: str, ident: str, doc: Mapping[str, Any]) -> None: ...
+    async def update(self, tenant_id: str, kind: str, ident: str,
+                     fn: Callable[[dict[str, Any] | None], Mapping[str, Any] | None]) -> dict[str, Any] | None: ...
+    async def delete(self, tenant_id: str, kind: str, ident: str) -> bool: ...
 
 
 __all__ = [
-    "Cache", "Component", "EmbedTask", "Embedder", "EventLog", "Finding", "IndexEntry", "LLM", "LLMRequest",
+    "Cache", "Component", "Directory", "EmbedTask", "Embedder", "EventLog", "Finding", "IndexEntry", "LLM", "LLMRequest",
     "LLMResponse", "MemoryStore", "Message", "Researcher", "VectorIndex",
 ]

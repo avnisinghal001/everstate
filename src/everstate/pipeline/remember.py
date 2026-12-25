@@ -1,24 +1,33 @@
 """Remember: candidate memories -> durable, indexed, cache-coherent memories.
 
-    normalize → embed → reconcile → persist → index → emit → invalidate
+    normalize → embed → persist → index → emit → invalidate
 
-reconcile implements supersession instead of overwrite: when an ACTIVE memory with the
-same (scope, key) exists, an identical one is a no-op (dedupe) and a different one is
-written as version n+1 with `supersedes` pointing at the old row, which becomes
-SUPERSEDED (kept for audit and rollback). PROPOSED memories are persisted and embedded
-but never indexed or allowed to supersede until promoted.
+persist calls `MemoryStore.write_versioned` once per memory. The store atomically reads the
+ACTIVE rows for (tenant, scope, key) and applies the shared supersession rules
+(`everstate.domain.plan_versioned_write`): an identical ACTIVE memory makes the write a no-op,
+a different one is superseded (kept for audit) and the new row becomes version n+1. Concurrent
+writers therefore always leave exactly one ACTIVE version.
+
+index runs after the store commits. The store stays the source of truth: recall re-checks
+every index hit against the store, so a failed or stale index write can only hide a memory
+(repairable with `Everstate.reindex`), never show a superseded, deleted or foreign one.
+Index failures are retried, then recorded in `index_errors` and an `index.repair_needed` event.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
 
-from everstate.domain import Event, Memory, MemoryStatus, ScopeLevel
+from everstate.domain import Conflict, Event, Memory, MemoryStatus, ScopeLevel
 from everstate.ports import EmbedTask, IndexEntry
 from everstate.runtime import Runtime
+from everstate.serving import call_with_retries
 
 from .core import Pipeline, StageState
+
+log = logging.getLogger("everstate.remember")
 
 
 @dataclass
@@ -26,9 +35,13 @@ class RememberState(StageState):
     rt: Runtime = None   # type: ignore[assignment]
     actor: str = ""
     incoming: list[Memory] = field(default_factory=list)
-    written: list[Memory] = field(default_factory=list)       # new rows (result)
-    superseded: list[Memory] = field(default_factory=list)    # old rows marked SUPERSEDED
+    expect: MemoryStatus | None = None                        # precondition, e.g. PROPOSED when promoting
+    results: list[Memory] = field(default_factory=list)       # one per incoming, same order
+    written: list[Memory] = field(default_factory=list)       # rows created or promoted
+    superseded: list[Memory] = field(default_factory=list)    # rows marked SUPERSEDED
     duplicates: list[Memory] = field(default_factory=list)    # existing rows returned instead
+    conflicts: list[str] = field(default_factory=list)        # ids whose `expect` precondition failed
+    index_errors: list[str] = field(default_factory=list)
 
 
 class Normalize:
@@ -39,9 +52,13 @@ class Normalize:
         out = []
         for m in s.incoming:
             content = " ".join(m.content.split())
+            key = m.key.strip()
             if not content:
                 raise ValueError("memory content is empty")
-            changes: dict = {"content": content, "confidence": min(1.0, max(0.0, m.confidence)), "key": m.key.strip()}
+            if not key:
+                raise ValueError("memory key is empty")
+            changes: dict = {"content": content, "confidence": min(1.0, max(0.0, m.confidence)), "key": key,
+                             "updated_at": m.updated_at}
             if m.scope.level is ScopeLevel.SESSION and m.expires_at is None:
                 changes["expires_at"] = time.time() + ttl
             out.append(m.evolve(**changes))
@@ -53,34 +70,13 @@ class Embed:
     name = "embed"
 
     async def __call__(self, s: RememberState) -> RememberState:
-        todo = [i for i, m in enumerate(s.incoming) if m.embedding is None]
+        model = s.rt.embedder.model_id
+        todo = [i for i, m in enumerate(s.incoming) if m.embedding is None or m.embedding_model != model]
         if todo:
             vectors = await s.rt.embedder.embed([s.incoming[i].content for i in todo], task=EmbedTask.DOCUMENT)
             for i, vec in zip(todo, vectors):
-                s.incoming[i] = s.incoming[i].evolve(embedding=vec, embedding_model=s.rt.embedder.model_id)
-        return s
-
-
-class Reconcile:
-    name = "reconcile"
-
-    async def __call__(self, s: RememberState) -> RememberState:
-        keep: list[Memory] = []
-        for m in s.incoming:
-            if m.status is not MemoryStatus.ACTIVE:
-                keep.append(m)
-                continue
-            existing = await s.rt.store.find(m.tenant_id, scopes=[m.scope], statuses=[MemoryStatus.ACTIVE], key=m.key, limit=5)
-            same = next((e for e in existing if e.digest == m.digest), None)
-            if same is not None:
-                s.duplicates.append(same)
-                continue
-            if existing:
-                latest = existing[0]
-                s.superseded += [e.evolve(status=MemoryStatus.SUPERSEDED) for e in existing]
-                m = m.evolve(supersedes=latest.id, version=latest.version + 1)
-            keep.append(m)
-        s.incoming = keep
+                s.incoming[i] = s.incoming[i].evolve(embedding=vec, embedding_model=model,
+                                                     updated_at=s.incoming[i].updated_at)
         return s
 
 
@@ -88,8 +84,20 @@ class Persist:
     name = "persist"
 
     async def __call__(self, s: RememberState) -> RememberState:
-        await s.rt.store.put_many([*s.superseded, *s.incoming])
-        s.written = list(s.incoming)
+        for m in s.incoming:
+            try:
+                outcome = await s.rt.store.write_versioned(m, expect=s.expect)
+            except Conflict:
+                if s.expect is None:
+                    raise
+                s.conflicts.append(m.id)   # e.g. already promoted/rejected by someone else
+                continue
+            s.results.append(outcome.result)
+            if outcome.written is not None:
+                s.written.append(outcome.written)
+            if outcome.duplicate is not None:
+                s.duplicates.append(outcome.duplicate)
+            s.superseded += outcome.superseded
         return s
 
 
@@ -97,17 +105,35 @@ class Index:
     name = "index"
 
     async def __call__(self, s: RememberState) -> RememberState:
-        if not s.rt.index.colocated:
-            by_tenant: dict[str, list[IndexEntry]] = {}
-            for m in s.written:
-                if m.status is MemoryStatus.ACTIVE and m.embedding is not None:
-                    by_tenant.setdefault(m.tenant_id, []).append(
-                        IndexEntry(m.id, list(m.embedding), m.scope.key, m.kind.value, m.expires_at))
-            for tenant, entries in by_tenant.items():
-                await s.rt.index.upsert(tenant, entries)
-            for m in s.superseded:
-                await s.rt.index.delete(m.tenant_id, [m.id])
+        idx = s.rt.index
+        if idx.colocated:
+            return s
+        by_tenant: dict[str, list[IndexEntry]] = {}
+        for m in s.written:
+            if m.status is MemoryStatus.ACTIVE and m.embedding is not None:
+                by_tenant.setdefault(m.tenant_id, []).append(
+                    IndexEntry(m.id, list(m.embedding), m.scope.key, m.kind.value, m.expires_at))
+        stale: dict[str, list[str]] = {}
+        for m in s.superseded:
+            stale.setdefault(m.tenant_id, []).append(m.id)
+        for tenant, entries in by_tenant.items():
+            await self._attempt(s, tenant, "upsert", lambda: idx.upsert(tenant, entries), [e.memory_id for e in entries])
+        for tenant, ids in stale.items():
+            await self._attempt(s, tenant, "delete", lambda: idx.delete(tenant, ids), ids)
         return s
+
+    @staticmethod
+    async def _attempt(s: RememberState, tenant: str, op: str, fn, ids: list[str]) -> None:  # noqa: ANN001
+        try:
+            await call_with_retries(fn, timeout=10.0, retries=2, base_delay=0.1, what=f"index.{op}")
+        except Exception as exc:  # noqa: BLE001 - the store already committed; record and continue
+            log.error("index %s failed for %s (run reindex to repair): %s", op, ids, exc)
+            s.index_errors.append(f"{op}: {exc}")
+            try:
+                await s.rt.events.append(Event(tenant_id=tenant, kind="index.repair_needed", actor="system",
+                                               payload={"op": op, "memory_ids": ids, "error": str(exc)[:300]}))
+            except Exception:  # noqa: BLE001
+                log.exception("could not record index repair event")
 
 
 class Emit:
@@ -118,7 +144,8 @@ class Emit:
             await s.rt.events.append(Event(
                 tenant_id=m.tenant_id, kind="memory.written", actor=s.actor, scope=m.scope,
                 session_id=m.provenance.session_id,
-                payload={"memory_id": m.id, "key": m.key, "status": m.status.value, "supersedes": m.supersedes},
+                payload={"memory_id": m.id, "key": m.key, "status": m.status.value, "supersedes": m.supersedes,
+                         "version": m.version},
             ))
         return s
 
@@ -133,4 +160,4 @@ class Invalidate:
 
 
 def build_remember_pipeline() -> Pipeline[RememberState]:
-    return Pipeline("remember", Normalize(), Embed(), Reconcile(), Persist(), Index(), Emit(), Invalidate())
+    return Pipeline("remember", Normalize(), Embed(), Persist(), Index(), Invalidate(), Emit())

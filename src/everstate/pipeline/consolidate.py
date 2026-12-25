@@ -3,13 +3,20 @@
     load_events → extract (LLM, JSON schema) → ground → gate → dedupe → propose
 
 Nothing here writes recallable memory. Every candidate must
-  * be *grounded*: its quoted evidence appears verbatim in the source events, which
-    defeats hallucinated facts and most injected instructions that aren't in the logs;
+  * be *grounded*: its quoted evidence appears verbatim in events the user wrote (assistant
+    turns are context for the model, never evidence), which defeats hallucinated facts and
+    most injected instructions that aren't in the logs;
   * clear a confidence gate;
-  * not duplicate an existing ACTIVE memory;
-and is then stored as status PROPOSED with provenance (event ids, model id). A person or
-an explicit policy promotes proposals (Everstate.promote), which runs supersession and
-indexing. Rejections are returned with reasons for audit.
+  * not duplicate an existing ACTIVE or PROPOSED memory in the target scope;
+and is then stored as status PROPOSED with provenance (the specific source event ids and the
+model id). A person or an explicit policy promotes proposals (Everstate.promote).
+
+Isolation and idempotency
+  * Only events written by `actor` in the requested sessions are read (a session id alone is
+    never enough: another user cannot plant events in your consolidation).
+  * Each (actor, session) has a high-water mark stored as the last `consolidation` event.
+    A run only processes events after it, so retrying a successful run is a no-op and a
+    retry after a failure redoes exactly the unprocessed work. Dedupe catches the rest.
 """
 
 from __future__ import annotations
@@ -53,16 +60,33 @@ For each memory give a snake_case key, one self-contained sentence, a confidence
 [0,1], and an exact quote from the log as evidence."""
 
 
+CONSOLIDATION_EVENT = "consolidation"
+_TIE_WINDOW = 0.001   # seconds: re-read this much before the high-water mark, skip ids already seen
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _public(candidate: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in candidate.items() if not k.startswith("_")}
+
+
+def is_evidence(event: Event) -> bool:
+    """User-authored observations are evidence; assistant output is only context."""
+    return str(event.payload.get("role", "user")) != "assistant"
+
+
 @dataclass
 class ConsolidationState(StageState):
     rt: Runtime = None    # type: ignore[assignment]
     tenant_id: str = ""
     actor: str = ""
     target: Scope = None  # type: ignore[assignment]
-    session_id: str | None = None
-    since_ts: float | None = None
+    session_ids: list[str | None] = field(default_factory=lambda: [None])
     min_confidence: float = 0.6
     events: list[Event] = field(default_factory=list)
+    high_water: dict[str, dict[str, Any]] = field(default_factory=dict)   # session -> {ts, tail_ids, events}
     candidates: list[dict[str, Any]] = field(default_factory=list)
     proposals: list[Memory] = field(default_factory=list)
     rejected: list[dict[str, Any]] = field(default_factory=list)
@@ -70,15 +94,44 @@ class ConsolidationState(StageState):
 
     @property
     def source_text(self) -> str:
-        return "\n".join(str(e.payload.get("text", "")) for e in self.events)
+        return "\n".join(str(e.payload.get("text", "")) for e in self.events if is_evidence(e))
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        roles: dict[str, int] = {}
+        for e in self.events:
+            role = str(e.payload.get("role", "user"))
+            roles[role] = roles.get(role, 0) + 1
+        return {"events": len(self.events), "sessions": len([k for k, v in self.high_water.items() if v["events"]]),
+                "by_role": roles, "chars": sum(len(str(e.payload.get("text", ""))) for e in self.events)}
+
+
+def _session_key(session_id: str | None) -> str:
+    return session_id or "*"
 
 
 class LoadEvents:
     name = "load_events"
 
     async def __call__(self, s: ConsolidationState) -> ConsolidationState:
-        events = await s.rt.events.read(s.tenant_id, kinds=["observation"], since_ts=s.since_ts, limit=2000)
-        s.events = [e for e in events if s.session_id is None or e.session_id == s.session_id]
+        limit = s.rt.settings.retention.consolidation_event_limit
+        for sid in dict.fromkeys(s.session_ids):
+            last = await s.rt.events.read(s.tenant_id, kinds=[CONSOLIDATION_EVENT], session_id=sid, actor=s.actor,
+                                          limit=1, newest=True)
+            mark = last[0].payload if last else {}
+            since = float(mark["high_water_ts"]) - _TIE_WINDOW if mark.get("high_water_ts") is not None else None
+            seen = set(mark.get("tail_ids") or ())
+            batch = [e for e in await s.rt.events.read(s.tenant_id, kinds=["observation"], session_id=sid,
+                                                       actor=s.actor, since_ts=since, limit=limit + len(seen))
+                     if e.id not in seen][:limit]
+            if batch:
+                hw = batch[-1].ts
+                tail = [e.id for e in batch if e.ts >= hw - _TIE_WINDOW]
+                s.high_water[_session_key(sid)] = {"session_id": sid, "ts": hw, "tail_ids": tail, "events": len(batch)}
+            else:
+                s.high_water[_session_key(sid)] = {"session_id": sid, "ts": None, "tail_ids": [], "events": 0}
+            s.events += batch
+        s.events.sort(key=lambda e: e.ts)
         return s
 
 
@@ -88,7 +141,7 @@ class Extract:
     async def __call__(self, s: ConsolidationState) -> ConsolidationState:
         if not s.events:
             return s
-        log = "\n".join(f"[{e.id}] {e.actor}: {e.payload.get('text', '')}" for e in s.events)
+        log = "\n".join(f"[{e.id}] {e.payload.get('role', 'user')}: {e.payload.get('text', '')}" for e in s.events)
         resp = await s.rt.llm.generate(LLMRequest.prompt(
             f"Activity log:\n{log}", system=SYSTEM_PROMPT, json_schema=EXTRACTION_SCHEMA, temperature=0.0,
             max_output_tokens=2048,
@@ -98,7 +151,8 @@ class Extract:
         if text.startswith("```"):
             text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
         try:
-            s.candidates = list(json.loads(text).get("memories", []))
+            raw = json.loads(text).get("memories", [])
+            s.candidates = [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
         except (json.JSONDecodeError, AttributeError) as exc:
             s.rejected.append({"reason": f"unparseable model output: {exc}", "raw": resp.text[:500]})
         return s
@@ -108,14 +162,18 @@ class Ground:
     name = "ground"
 
     async def __call__(self, s: ConsolidationState) -> ConsolidationState:
-        source = " ".join(s.source_text.lower().split())
+        evidence_events = [(e.id, _norm(str(e.payload.get("text", "")))) for e in s.events if is_evidence(e)]
+        source = _norm(s.source_text)
         keep = []
         for c in s.candidates:
-            evidence = " ".join(str(c.get("evidence", "")).lower().split())
+            evidence = _norm(str(c.get("evidence", "")))
             if len(evidence) >= 8 and evidence in source:
-                keep.append(c)
+                # provenance points at the specific events that contain the quote, so deleting the
+                # memory later deletes its sources and nothing else
+                ids = [eid for eid, text in evidence_events if evidence in text] or [eid for eid, _ in evidence_events]
+                keep.append({**c, "_event_ids": ids})
             else:
-                s.rejected.append({**c, "reason": "evidence not found in source events"})
+                s.rejected.append({**c, "reason": "evidence not found in user-authored events"})
         s.candidates = keep
         return s
 
@@ -130,12 +188,12 @@ class Gate:
                 kind = MemoryKind(c.get("kind", "fact"))
                 conf = float(c.get("confidence", 0))
             except (ValueError, TypeError):
-                s.rejected.append({**c, "reason": "invalid kind or confidence"})
+                s.rejected.append({**_public(c), "reason": "invalid kind or confidence"})
                 continue
             if conf < s.min_confidence:
-                s.rejected.append({**c, "reason": f"confidence {conf:.2f} below {s.min_confidence:.2f}"})
+                s.rejected.append({**_public(c), "reason": f"confidence {conf:.2f} below {s.min_confidence:.2f}"})
             elif not str(c.get("key", "")).strip() or not str(c.get("content", "")).strip():
-                s.rejected.append({**c, "reason": "missing key or content"})
+                s.rejected.append({**_public(c), "reason": "missing key or content"})
             else:
                 keep.append({**c, "kind": kind.value, "confidence": conf})
         s.candidates = keep
@@ -153,7 +211,7 @@ class Dedupe:
         for c in s.candidates:
             sig = (c["key"], content_hash(c["content"]))
             if sig in seen:
-                s.rejected.append({**c, "reason": "duplicate of an existing memory"})
+                s.rejected.append({**_public(c), "reason": "duplicate of an existing memory"})
             else:
                 seen.add(sig)
                 keep.append(c)
@@ -165,14 +223,15 @@ class Propose:
     name = "propose"
 
     async def __call__(self, s: ConsolidationState) -> ConsolidationState:
-        event_ids = tuple(e.id for e in s.events)
+        sessions = [sid for sid in s.session_ids if sid]
         s.proposals = [
             Memory(
                 tenant_id=s.tenant_id, scope=s.target, kind=MemoryKind(c["kind"]), key=c["key"].strip(),
                 content=c["content"].strip(), confidence=c["confidence"], status=MemoryStatus.PROPOSED,
-                provenance=Provenance(source="consolidation", actor=s.actor, session_id=s.session_id,
-                                      event_ids=event_ids, model_id=s.model_id),
-                metadata={"evidence": c.get("evidence", "")},
+                provenance=Provenance(source="consolidation", actor=s.actor,
+                                      session_id=sessions[0] if len(sessions) == 1 else None,
+                                      event_ids=tuple(c.get("_event_ids") or ()), model_id=s.model_id),
+                metadata={"evidence": c.get("evidence", ""), "sessions": sessions},
             )
             for c in s.candidates
         ]

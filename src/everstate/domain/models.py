@@ -246,6 +246,11 @@ class Event:
     session_id: str | None = None
     id: str = field(default_factory=lambda: new_id("evt"))
     ts: float = field(default_factory=time.time)
+    expires_at: float | None = None   # retention: observations expire, audit events do not
+
+    @property
+    def expired(self) -> bool:
+        return self.expires_at is not None and self.expires_at <= time.time()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -257,6 +262,7 @@ class Event:
             "session_id": self.session_id,
             "payload": dict(self.payload),
             "ts": self.ts,
+            "expires_at": self.expires_at,
         }
 
     @classmethod
@@ -270,6 +276,7 @@ class Event:
             session_id=raw.get("session_id"),
             payload=dict(raw.get("payload") or {}),
             ts=float(raw.get("ts", time.time())),
+            expires_at=float(raw["expires_at"]) if raw.get("expires_at") is not None else None,
         )
 
 

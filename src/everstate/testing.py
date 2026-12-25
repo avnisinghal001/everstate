@@ -7,7 +7,9 @@ against your own adapter before registering it:
     from everstate.testing import check_store, check_index, check_cache, check_events
 
     asyncio.run(check_store(MyStore()))
+    asyncio.run(check_store_concurrency(MyStore()))
     asyncio.run(check_index(MyIndex(dimensions=8)))
+    asyncio.run(check_directory(MyDirectory()))
 
 Each check raises AssertionError with a precise message on the first violation.
 They use unique tenant ids, so they are safe to run against a shared dev backend.
@@ -15,11 +17,12 @@ They use unique tenant ids, so they are safe to run against a shared dev backend
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 
-from everstate.domain import Event, Memory, MemoryKind, MemoryStatus, Provenance, Scope
-from everstate.ports import Cache, EventLog, IndexEntry, MemoryStore, VectorIndex
+from everstate.domain import Conflict, Event, Memory, MemoryKind, MemoryStatus, Provenance, Scope
+from everstate.ports import Cache, Directory, EventLog, IndexEntry, MemoryStore, VectorIndex
 from everstate.vectors import normalize
 
 
@@ -132,21 +135,118 @@ async def check_cache(cache: Cache) -> None:
     assert await cache.get(k) == b"v1"
     await cache.set(k, b"v2", ttl_seconds=60)
     assert await cache.get(k) == b"v2"
+    assert await cache.get_many([k, k + ":missing"]) == [b"v2", None], "get_many must preserve order"
     assert await cache.delete(k) == 1 and await cache.get(k) is None
     assert await cache.incr(k + ":n") == 1 and await cache.incr(k + ":n") == 2
 
 
 async def check_events(log: EventLog) -> None:
-    """EventLog contract: append-only, tenant-isolated, filter by kind and since_ts, oldest first."""
+    """EventLog contract.
+
+    1. append-only, tenant-isolated, chronological (oldest first)
+    2. filters: kind, since_ts (exclusive), session_id, actor
+    3. limit keeps the oldest matches, or the newest with newest=True (still chronological)
+    4. expired events (expires_at in the past) are never returned
+    5. delete removes by id, is tenant-isolated and returns how many existed
+    """
     t, other = _tenant(), _tenant()
-    e1 = Event(tenant_id=t, kind="observation", actor="a", payload={"text": "one"}, ts=time.time() - 5)
-    e2 = Event(tenant_id=t, kind="recall", actor="a", payload={})
-    e3 = Event(tenant_id=t, kind="observation", actor="a", payload={"text": "three"})
-    for e in (e1, e2, e3):
+    now = time.time()
+    e1 = Event(tenant_id=t, kind="observation", actor="a", payload={"text": "one"}, session_id="s1", ts=now - 5)
+    e2 = Event(tenant_id=t, kind="recall", actor="a", payload={}, ts=now - 4)
+    e3 = Event(tenant_id=t, kind="observation", actor="b", payload={"text": "three"}, session_id="s1", ts=now - 3)
+    e4 = Event(tenant_id=t, kind="observation", actor="a", payload={"text": "four"}, session_id="s2", ts=now - 2)
+    gone = Event(tenant_id=t, kind="observation", actor="a", payload={"text": "old"}, ts=now - 1, expires_at=now - 0.5)
+    for e in (e1, e2, e3, e4, gone):
         await log.append(e)
-    await log.append(Event(tenant_id=other, kind="observation", actor="x", payload={}))
+    await log.append(Event(tenant_id=other, kind="observation", actor="a", payload={}, session_id="s1"))
+
     obs = await log.read(t, kinds=["observation"])
-    assert [e.id for e in obs] == [e1.id, e3.id], "read must filter by kind, oldest first"
-    assert [e.id for e in await log.read(t, since_ts=e1.ts)] == [e2.id, e3.id], "since_ts is exclusive"
+    assert [e.id for e in obs] == [e1.id, e3.id, e4.id], "read must filter by kind, oldest first, skip expired"
+    assert [e.id for e in await log.read(t, since_ts=e1.ts)] == [e2.id, e3.id, e4.id], "since_ts is exclusive"
+    assert [e.id for e in await log.read(t, session_id="s1")] == [e1.id, e3.id], "session filter"
+    assert [e.id for e in await log.read(t, actor="a", kinds=["observation"])] == [e1.id, e4.id], "actor filter"
+    assert [e.id for e in await log.read(t, session_id="s1", actor="a")] == [e1.id], "filters combine"
+    assert [e.id for e in await log.read(t, limit=2)] == [e1.id, e2.id], "limit keeps the oldest by default"
+    assert [e.id for e in await log.read(t, limit=2, newest=True)] == [e3.id, e4.id], "newest=True keeps the newest"
     assert all(e.tenant_id == t for e in await log.read(t)), "tenant isolation violated on read"
-    assert obs[0].payload == {"text": "one"}, "payload must round-trip"
+    assert obs[0].payload == {"text": "one"} and obs[0].session_id == "s1", "fields must round-trip"
+
+    assert await log.delete(other, [e1.id]) == 0, "tenant isolation violated on delete"
+    assert await log.delete(t, [e1.id, "evt_missing"]) == 1, "delete must count only existing events"
+    assert e1.id not in {e.id for e in await log.read(t)}
+
+
+async def check_store_concurrency(store: MemoryStore, *, writers: int = 12) -> None:
+    """MemoryStore atomicity contract.
+
+    1. N concurrent write_versioned calls for one (tenant, scope, key) leave exactly one ACTIVE
+       row, and every other version is SUPERSEDED (no lost or duplicated versions)
+    2. writing identical content to an ACTIVE row is a no-op returning the existing row
+    3. write_versioned(expect=PROPOSED) succeeds once; a second promotion raises Conflict
+    4. concurrent update_many calls never lose an update
+    """
+    t = _tenant()
+
+    def mem(content: str, status: MemoryStatus = MemoryStatus.ACTIVE) -> Memory:
+        return _memory(t, "editor", content, status=status)
+
+    results = await asyncio.gather(*(store.write_versioned(mem(f"editor v{i}")) for i in range(writers)))
+    rows = await store.find(t, key="editor", limit=1000)
+    active = [m for m in rows if m.status is MemoryStatus.ACTIVE]
+    assert len(active) == 1, f"expected exactly one ACTIVE version, found {len(active)}"
+    assert len(rows) == writers, f"expected {writers} stored versions, found {len(rows)}"
+    assert sorted(m.version for m in rows) == list(range(1, writers + 1)), "versions must be 1..N without gaps"
+    assert all(r.written is not None for r in results)
+
+    (current,) = active
+    again = await store.write_versioned(mem(current.content))
+    assert again.written is None and again.duplicate is not None and again.duplicate.id == current.id, \
+        "identical content must deduplicate to the ACTIVE row"
+
+    proposal = mem("editor via review", MemoryStatus.PROPOSED)
+    await store.write_versioned(proposal)
+    promoted = proposal.evolve(status=MemoryStatus.ACTIVE)
+    outcome = await store.write_versioned(promoted, expect=MemoryStatus.PROPOSED)
+    assert outcome.written is not None and outcome.written.supersedes == current.id
+    try:
+        await store.write_versioned(promoted, expect=MemoryStatus.PROPOSED)
+    except Conflict:
+        pass
+    else:
+        raise AssertionError("promoting twice must raise Conflict")
+
+    counter = _memory(t, "counter", "feedback target")
+    await store.put(counter)
+
+    def bump(m: Memory) -> Memory:
+        n = int(m.metadata.get("n", 0)) + 1
+        return m.evolve(metadata={**m.metadata, "n": n})
+
+    await asyncio.gather(*(store.update_many(t, [counter.id], bump) for _ in range(writers)))
+    (final,) = await store.get_many(t, [counter.id])
+    assert final.metadata.get("n") == writers, f"lost updates: expected {writers}, got {final.metadata.get('n')}"
+    assert await store.update_many(t, [counter.id], lambda m: None) == [], "fn returning None leaves the row"
+
+
+async def check_directory(directory: Directory) -> None:
+    """Directory contract: tenant/kind-partitioned JSON documents with atomic update."""
+    t, other = _tenant(), _tenant()
+    await directory.put(t, "team", "core", {"id": "core", "members": ["a@x.io"]})
+    assert await directory.get(t, "team", "core") == {"id": "core", "members": ["a@x.io"]}
+    assert await directory.get(other, "team", "core") is None, "tenant isolation violated"
+    assert await directory.get(t, "agent", "core") is None, "kinds must be separate"
+
+    def add(member: str):
+        def fn(doc):
+            doc = doc or {"id": "core", "members": []}
+            return {**doc, "members": sorted({*doc["members"], member})}
+        return fn
+
+    await asyncio.gather(*(directory.update(t, "team", "core", add(f"u{i}@x.io")) for i in range(8)))
+    members = (await directory.get(t, "team", "core"))["members"]
+    assert len(members) == 9, f"concurrent updates lost members: {members}"
+    await directory.put(t, "team", "alpha", {"id": "alpha"})
+    assert [d["id"] for d in await directory.list(t, "team")] == ["alpha", "core"], "list is ordered by id"
+    assert await directory.update(t, "team", "alpha", lambda doc: None) is None
+    assert await directory.get(t, "team", "alpha") is None, "update returning None deletes"
+    assert await directory.delete(t, "team", "core") is True and await directory.delete(t, "team", "core") is False
