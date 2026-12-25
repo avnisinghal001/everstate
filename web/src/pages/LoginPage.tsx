@@ -179,7 +179,7 @@ export function LoginPage() {
         </div>
 
         <div className="login-foot">
-          <span>Spanner · BigQuery · Gemini · Cloud Run</span>
+          <span>Spanner · Redis · Gemini · Cloud Run</span>
           <span>Scoped by org → team → agent → user</span>
         </div>
       </section>

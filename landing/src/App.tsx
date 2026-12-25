@@ -87,7 +87,7 @@ const CODE: Record<string, ReactNode> = {
   Config: (
     <>
       <span className="c"># pick a profile, override any single port</span>{"\n"}
-      EVERSTATE_PROFILE=<span className="s">gcp</span>          <span className="c"># Spanner + Vertex AI + BigQuery, Memorystore serving</span>{"\n"}
+      EVERSTATE_PROFILE=<span className="s">gcp</span>          <span className="c"># Spanner system of record + Vertex AI, Redis as cache</span>{"\n"}
       EVERSTATE_INDEX=<span className="s">qdrant</span>          <span className="c"># or redis · spanner · pinecone · vertex_vector_search</span>{"\n"}
       EVERSTATE_EMBEDDER=<span className="s">vertex</span>       <span className="c"># gemini-embedding-001 · or ollama (EmbeddingGemma)</span>{"\n"}
       EVERSTATE_EMBED_DIMENSIONS=<span className="s">768</span>{"\n"}
@@ -320,13 +320,13 @@ export default function App() {
         <section className="sec" id="infrastructure">
           <div className="wrap">
             <Head kicker="Infrastructure" title="Native to Google Cloud. Portable everywhere else.">
-              One engine, seven interfaces. In production, Spanner is the source of truth and Memorystore serves reads
-              in about a millisecond. On a laptop, everything runs in Redis and Ollama.
+              One engine, one service. In production, Spanner is the single source of truth for memories, events and
+              access facts, with exact vector search inside the same transactions. On a laptop, everything runs in Redis and Ollama.
             </Head>
             <div className="infra reveal"><InfraScene /></div>
             <div className="profiles">
-              <div className="profile reveal"><code>profile = gcp</code><p>Spanner + ANN, BigQuery events, Vertex AI embeddings and Gemini, Memorystore as the serving tier.</p></div>
-              <div className="profile reveal"><code>profile = redis</code><p>Redis 8 or Valkey serves everything: store, vector index, cache and event stream.</p></div>
+              <div className="profile reveal"><code>profile = gcp</code><p>Spanner for memories, events and directory (exact KNN, ANN optional on Enterprise), Vertex AI embeddings and Gemini, Redis as an optional cache.</p></div>
+              <div className="profile reveal"><code>profile = redis</code><p>Redis 8 or Valkey serves everything: store, vector index, cache, event stream and directory.</p></div>
               <div className="profile reveal"><code>profile = local</code><p>In-process with deterministic stand-ins. The full test suite runs with no cloud account.</p></div>
             </div>
           </div>

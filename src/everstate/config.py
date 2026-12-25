@@ -54,8 +54,9 @@ class EmbeddingSettings(BaseModel):
 
 
 class LLMSettings(BaseModel):
-    model: str = "gemini-3.8-flash"
-    reasoning_model: str = "gemini-4-argon"
+    # Required for the gemini / openai_compatible adapters: no default, because a model id that
+    # does not exist in the caller's Vertex AI location only fails at request time.
+    model: str = ""
     temperature: float = 0.2
     base_url: str | None = None         # openai_compatible: e.g. http://127.0.0.1:18080/v1
     api_key: str | None = None
@@ -93,7 +94,6 @@ class GoogleSettings(BaseModel):
     #        strongly consistent). ann: APPROX_COSINE_DISTANCE vector index (Enterprise edition).
     spanner_search: Literal["ann", "exact"] = "exact"
     spanner_num_leaves_to_search: int = 16
-
 
 
 class VectorDBSettings(BaseModel):
@@ -207,8 +207,7 @@ class Settings(BaseModel):
             embedding=EmbeddingSettings(**section(EmbeddingSettings, "EMBED_")),
             llm_settings=LLMSettings(**section(
                 LLMSettings, "LLM_",
-                {"model": "EVERSTATE_CHAT_MODEL", "reasoning_model": "EVERSTATE_REASONING_MODEL",
-                 "base_url": "OPENAI_BASE_URL", "api_key": "OPENAI_API_KEY"},
+                {"model": "EVERSTATE_CHAT_MODEL", "base_url": "OPENAI_BASE_URL", "api_key": "OPENAI_API_KEY"},
             )),
             redis=RedisSettings(**section(RedisSettings, "REDIS_")),
             google=GoogleSettings(**section(

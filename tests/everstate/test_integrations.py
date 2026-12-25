@@ -14,6 +14,8 @@ from everstate.api.auth import AuthConfig
 from everstate.integrations.adk import EverstateMemoryService, memory_tools
 from everstate.mcp.server import EverstateClient, build_server
 
+needs_mcp = pytest.mark.skipif(__import__("importlib").util.find_spec("mcp") is None, reason="needs the mcp extra")
+
 pytestmark = pytest.mark.asyncio
 
 
@@ -36,6 +38,7 @@ async def _tool(server, name: str, **args):
     return json.loads(blocks[0].text)
 
 
+@needs_mcp
 async def test_mcp_tools_go_through_the_api_with_an_api_key():
     es = _engine()
     app = create_app(engine=es, auth=AuthConfig(allowed_emails="acme.com", org_domains=frozenset({"acme.com"})))

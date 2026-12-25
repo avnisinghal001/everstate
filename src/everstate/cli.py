@@ -17,15 +17,23 @@ import sys
 from everstate.config import Settings
 
 
-def _serve(args: argparse.Namespace) -> None:
+def _serve(args: argparse.Namespace) -> int:
     import uvicorn
 
+    from everstate.domain import ConfigurationError
+
+    try:   # fail before binding the port: a mis-configured deploy must not start
+        Settings.from_env().check_deployable()
+    except ConfigurationError as exc:
+        print(f"everstate: {exc}", file=sys.stderr)
+        return 2
     uvicorn.run("everstate.api.app:app", host=args.host, port=args.port, reload=args.reload,
-                proxy_headers=True, forwarded_allow_ips="*")
+                proxy_headers=True, forwarded_allow_ips="*", lifespan="on")
+    return 0
 
 
 def _ddl(args: argparse.Namespace) -> None:
-    from everstate.adapters.google.spanner import ddl
+    from everstate.adapters.google.spanner_schema import ddl
 
     s = Settings.from_env()
     g = s.google
@@ -66,8 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     reindex.add_argument("tenant")
     args = parser.parse_args(argv)
     if args.command == "serve":
-        _serve(args)
-        return 0
+        return _serve(args)
     if args.command == "ddl":
         _ddl(args)
         return 0

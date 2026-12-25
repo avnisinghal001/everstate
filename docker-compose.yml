@@ -3,7 +3,7 @@
 #           index engines can be exercised. Stand-in for Memorystore.
 #   ollama  serves EmbeddingGemma (Google's open 768-d embedding model), the local
 #           stand-in for Vertex AI embeddings.
-#   console the Everstate console + /api/v2 wired to both (profile=redis, embedder=ollama)
+#   console the Everstate service (API + dashboard) wired to both (profile=redis, embedder=ollama)
 #
 #   make simulator     # starts redis + ollama and pulls embeddinggemma
 #   docker compose up console
@@ -25,7 +25,7 @@ services:
     build: .
     ports: ["127.0.0.1:8080:8080"]
     environment:
-      EVERSTATE_OFFLINE: "true"
+      AUTH_ALLOWED_EMAILS: "*"
       EVERSTATE_PROFILE: redis
       EVERSTATE_EMBEDDER: ollama
       EVERSTATE_REDIS_URL: redis://redis:6379/0

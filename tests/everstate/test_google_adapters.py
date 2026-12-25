@@ -9,15 +9,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from everstate import Settings
-from everstate.adapters.google import spanner as sp
-from everstate.adapters.google.vertex import GeminiLLM, VertexEmbedder
-from everstate.adapters.memory import InMemoryStore, InMemoryVectorIndex
-from everstate.container import build_runtime
-from everstate.domain import Memory, MemoryKind, MemoryStatus, Provenance, Scope
-from everstate.ports import EmbedTask, LLMRequest
-from everstate.registry import Registry, registry as default_registry
-from everstate.serving import SafeCache, unwrap
+pytest.importorskip("google.cloud.spanner", reason="needs the gcp extra")
+pytest.importorskip("google.genai", reason="needs the gcp extra")
+
+from everstate import Settings  # noqa: E402
+from everstate.adapters.google import spanner as sp  # noqa: E402
+from everstate.adapters.google.vertex import GeminiLLM, VertexEmbedder  # noqa: E402
+from everstate.adapters.memory import InMemoryStore, InMemoryVectorIndex  # noqa: E402
+from everstate.container import build_runtime  # noqa: E402
+from everstate.domain import Memory, MemoryKind, MemoryStatus, Provenance, Scope  # noqa: E402
+from everstate.ports import EmbedTask, LLMRequest  # noqa: E402
+from everstate.registry import Registry, registry as default_registry  # noqa: E402
+from everstate.serving import SafeCache, unwrap  # noqa: E402
 
 
 

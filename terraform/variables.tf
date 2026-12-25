@@ -11,25 +11,25 @@ variable "region" {
 }
 
 variable "model_name" {
-  description = "The fast Gemini 4 model name for interactive ADK agents and session summarization."
+  description = "Gemini model for chat and consolidation (EVERSTATE_LLM_MODEL). Verify the id exists in your project's Vertex AI region before deploying."
   type        = string
   default     = "gemini-3.8-flash"
 }
 
 variable "reasoning_model_name" {
-  description = "The frontier Gemini 4 reasoning model name for offline REM synthesis, AlphaEvolve, and adversarial evals."
+  description = "Unused by the service; kept so existing tfvars files stay valid."
   type        = string
   default     = "gemini-4-argon"
 }
 
 variable "bq_dataset_id" {
-  description = "The BigQuery dataset ID for storing agent telemetry and ML models."
+  description = "Legacy BigQuery telemetry dataset (retained, no longer written by the service)."
   type        = string
   default     = "everstate_telemetry"
 }
 
 variable "bq_table_id" {
-  description = "The BigQuery table ID for storing interaction logs and traces."
+  description = "Legacy BigQuery interaction log table (retained, no longer written by the service)."
   type        = string
   default     = "agent_logs"
 }
@@ -41,7 +41,7 @@ variable "spanner_instance_id" {
 }
 
 variable "spanner_database_id" {
-  description = "The Google Cloud Spanner database ID for user preferences and summaries."
+  description = "Spanner database holding the Everstate tables (EverstateMemories, EverstateEvents, EverstateDirectory)."
   type        = string
   default     = "everstate_memory"
 }
@@ -128,4 +128,34 @@ variable "iap_proxy_url" {
   description = "The external URL of the IAP proxy or Application Load Balancer."
   type        = string
   default     = ""
+}
+
+variable "org_domains" {
+  description = "Comma-separated email domains that form shared organisation tenants (EVERSTATE_ORG_DOMAINS). Every other verified email gets a personal tenant."
+  type        = string
+  default     = ""
+}
+
+variable "admins" {
+  description = "Comma-separated emails that administer their organisation tenant (EVERSTATE_ADMINS)."
+  type        = string
+  default     = ""
+}
+
+variable "redis_url" {
+  description = "Optional Memorystore/Redis URL for the recall and embedding cache. Empty disables caching (EVERSTATE_CACHE=none); this module does not provision Redis."
+  type        = string
+  default     = ""
+}
+
+variable "embed_dimensions" {
+  description = "Embedding dimensions; must match vector_length of EverstateMemories.Embedding (768 in spanner.tf)."
+  type        = number
+  default     = 768
+}
+
+variable "max_instances" {
+  description = "Cloud Run max instances. The service is stateless with the gcp profile, so this is a cost cap, not a correctness limit."
+  type        = number
+  default     = 4
 }

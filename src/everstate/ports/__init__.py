@@ -1,6 +1,6 @@
 """Ports: the only contracts the engine depends on.
 
-Every backend (in-memory, Redis/Memorystore, Spanner, Firestore, BigQuery, Vertex AI,
+Every backend (in-memory, Redis/Memorystore, Spanner, Vertex AI, Ollama, Qdrant, Pinecone,
 OpenAI-compatible…) implements one or more of these Protocols. The engine and pipelines
 never import a cloud SDK; swapping infrastructure is a configuration change.
 

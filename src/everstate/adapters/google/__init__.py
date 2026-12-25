@@ -1,12 +1,9 @@
-"""Google Cloud adapters.
+"""Google Cloud adapters (install with `pip install everstate[gcp]`).
 
-    vertex         Vertex AI embeddings (gemini-embedding-001 / -2, text-embedding-005)
-                   and Gemini generation through the google-genai SDK
-    spanner        Spanner as system of record + colocated ANN vector index
-                   (ARRAY<FLOAT32>(vector_length=>N), CREATE VECTOR INDEX, APPROX_COSINE_DISTANCE)
-    firestore      Firestore store + find_nearest vector search (≤2048-d)
-    bigquery       BigQuery append-only event log (analytics, consolidation input)
-    vector_search  Vertex AI Vector Search (index endpoint, streaming upserts, namespace filters)
+    vertex   Vertex AI embeddings (gemini-embedding-001 / -2, text-embedding-005) and Gemini generation
+             through the google-genai SDK; optional Gemini + Google Search researcher
+    spanner  Spanner as the single system of record: memories with colocated exact (or ANN) vector
+             search, the event log and the directory, all with read-write transactions
 
 Credentials come from Application Default Credentials (ADC) everywhere.
 """

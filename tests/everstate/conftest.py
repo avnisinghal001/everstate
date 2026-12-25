@@ -10,7 +10,8 @@ import pytest_asyncio
 
 from everstate import Everstate, Settings
 
-REDIS_URL = os.environ.get("EVERSTATE_TEST_REDIS_URL", "redis://localhost:6379/15")
+# db 0: the Redis Query Engine (FT.CREATE) only indexes db 0. Tests isolate by key prefix.
+REDIS_URL = os.environ.get("EVERSTATE_TEST_REDIS_URL", "redis://localhost:6379/0")
 
 
 def _redis_available() -> bool:

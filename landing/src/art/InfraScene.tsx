@@ -16,15 +16,15 @@ function Bx({ o, w, d, h, tone = "line" }: { o: P; w: number; d: number; h: numb
 }
 
 const GCP: Array<[string, string, P]> = [
-  ["Cloud Spanner", "system of record · ANN", [250, 70]],
-  ["Memorystore", "serving tier · cache", [250, 190]],
-  ["BigQuery", "event log · analytics", [250, 310]],
+  ["Cloud Spanner", "memories · events · KNN", [250, 70]],
+  ["Memorystore", "optional cache", [250, 190]],
+  ["Firebase Auth", "Google sign-in", [250, 310]],
   ["Vertex AI", "embeddings · Gemini", [410, 380]],
 ];
 const BYO: Array<[string, string, P]> = [
   ["Redis 8 / Valkey", "everything in one", [820, 70]],
   ["Qdrant · Pinecone", "managed vectors", [820, 190]],
-  ["Firestore", "serverless store", [820, 310]],
+  ["SQLite", "example custom store", [820, 310]],
   ["Ollama", "local EmbeddingGemma", [680, 380]],
 ];
 const CORE: P = [560, 150];

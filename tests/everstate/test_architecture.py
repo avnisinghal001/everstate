@@ -140,3 +140,12 @@ def test_cli_prints_ddl_and_health(capsys, monkeypatch):
     assert "CREATE TABLE EverstateMemories" in out and "CREATE TABLE EverstateEvents" in out
     assert "CREATE VECTOR INDEX" not in out
     assert main(["health"]) == 0 and '"ok": true' in capsys.readouterr().out
+
+
+def test_serve_refuses_ephemeral_profile_on_cloud_run(monkeypatch, capsys):
+    from everstate.cli import main
+
+    monkeypatch.setenv("K_SERVICE", "everstate-console")
+    monkeypatch.delenv("EVERSTATE_PROFILE", raising=False)
+    assert main(["serve", "--port", "0"]) == 2
+    assert "refusing to start on Cloud Run" in capsys.readouterr().err
