@@ -45,7 +45,7 @@ const PRINCIPLES: Array<{ key: RegionKey; icon: PictogramName; title: string; br
   { key: "hippocampus", icon: "session", title: "Capture fast, keep briefly", brain: "hippocampus",
     body: "Every session gets short-term working memory under its id. It's cheap to write and expires on its own." },
   { key: "sleep", icon: "dream", title: "Consolidate while idle", brain: "sleep",
-    body: "When a session ends, a Dream cycle turns raw activity into proposed memories. Only evidence quoted verbatim survives." },
+    body: "When a session ends, consolidation turns raw activity into proposed memories. Only evidence quoted verbatim survives." },
   { key: "neocortex", icon: "memory", title: "Store what lasts", brain: "neocortex",
     body: "Approved memories are versioned, scoped and searchable by meaning. New versions supersede old ones; nothing is overwritten." },
   { key: "prefrontal", icon: "rules", title: "Let rules govern behaviour", brain: "prefrontal cortex",
@@ -127,9 +127,9 @@ export default function App() {
             <span className="kicker"><b>●</b>&nbsp; Memory infrastructure for AI agents</span>
             <h1>Agents that remember what <em>matters</em>.</h1>
             <p className="lede">
-              Everstate turns scattered conversations, documents and tool calls into memory your agents can trust:
-              <strong> captured per session, consolidated while idle, governed by your rules,</strong> and recalled in
-              about a millisecond, with the source of every answer.
+              Everstate turns scattered conversations, transcripts and tool calls into memory your agents can trust:
+              <strong> captured per session, consolidated when a session ends, approved by people,</strong> and recalled
+              with the source and score of every answer.
             </p>
             <div className="hero-actions">
               <a className="btn btn-clay" href="#developers">Start building</a>
