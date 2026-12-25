@@ -11,7 +11,7 @@ Plan: `docs/audit/MIGRATION_PLAN.md` (revision 2).
 | 3. Legacy removal and cleanup | done | `4efa60a` |
 | 4. Testing, benchmarking and validation | done (with the gaps listed below) | `9617faf` |
 | 5. Documentation | done | `2418176`, `41b4df0` |
-| 6. Independent review fixes | done | see "Review fixes" below |
+| 6. Independent review fixes | done | `aafa861` (details under "Review fixes") |
 
 (Commit ids are those on `origin/unify/single-engine`; an earlier version of this table listed ids
 from a local history that was rebuilt before pushing.)
@@ -195,6 +195,7 @@ Verification (25 Dec 2026):
 | New edge-case tests against the unfixed engine (`41b4df0`) | 20 failed, 7 passed |
 | Dashboard `npm ci` + `tsc` + `vite build`; landing build | pass |
 | Remaining warnings | 6, all the pre-existing Starlette `TestClient` per-request-cookie deprecation in `test_firebase.py` |
+| Re-verification from a clean run (same day, after `aafa861`) | identical results: full suite 210 passed / 5 skipped; Redis-backed tests 61 passed / 1 skipped; Spanner emulator 6 passed; in-process 143 / 72; core-only 133 / 76; dashboard and landing builds pass; supplied review file SHA-256 `b56be111…54fd5dc`, identical to the reviewer's copy |
 
 ## Known limitations and remaining work
 
