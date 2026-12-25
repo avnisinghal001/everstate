@@ -53,6 +53,11 @@ only edge packages import SDKs or frameworks, and the core never imports a drivi
   Every other email is its own **personal tenant**. Consumer domains therefore never share data.
 - **Admins**: `EVERSTATE_ADMINS` administer their organisation; a personal tenant's owner administers it.
 - **Teams and agents** are records in the `Directory` port: team members and admins, and each agent's owner.
+  - **Deleting a team or agent retires its id.** The record becomes a tombstone that grants nothing, and creating the same
+    id again is refused (409). Memories are keyed by `team:<id>` / `agent:<id>`, so a reused id would hand the old memories
+    to whoever recreated it.
+  - The memories themselves are kept: deleting a record never deletes data. Tenant admins can still review or delete them.
+  - Create, delete and reuse all go through one atomic `Directory.update` of the same document, so no interleaving reattaches data.
 - **Session ids** are namespaced on the server as `<email>/<client id>`. A caller cannot name
   another user's session.
 - **`policy.authorize(principal, action, scope, facts)`** is the only decision point:
@@ -109,8 +114,9 @@ misses and writes become no-ops. The bump is retried briefly, and failures are l
 counted in `/api/v2/health` (`cache_invalidation_failures`).
 
 Invalidation is an optimisation, not the safety mechanism. Every cache hit is re-validated with
-one `get_many` on the store: each cached memory must still exist, be ACTIVE and unexpired, and
-have the same scope, version and content. Otherwise the hit is discarded and recall recomputes.
+one `get_many` on the store: each cached memory, both returned and *suppressed* (the explanation
+carries their content), must still exist, be ACTIVE and unexpired, and have the same scope,
+version and content. Otherwise the hit is discarded and recall recomputes.
 An entry's TTL is also capped at its earliest-expiring memory. So even when invalidation fails,
 the cache never serves a deleted, superseded or expired memory. What it *can* do is omit a memory
 written since the entry was cached, for at most the TTL (60 s). The cost is one point read per
@@ -177,8 +183,15 @@ Dependents go first and the requested rows last: events, cached vectors, index e
 versions, then the memory itself. If a step fails, the anchor row still exists, so retrying
 `forget` with the same ids completes the deletion. Every step is idempotent.
 It writes a `forget` event that holds only ids and key hashes, never content. The receipt
-reports counts per plane:
-`store`, `index`, `versions`, `events`, `embedding_cache`, `recall_cache`.
+reports counts per plane: `store`, `index`, `versions`, `events`, `embedding_cache`, `recall_cache`.
+
+The receipt never claims cleanup that did not happen. `incomplete` lists the planes that could not be confirmed:
+- `recall_cache`: the generation bump failed, so the plane reports 0. Cached recalls are still re-validated, so the
+  deleted memory is not served from cache.
+- `embedding_cache`: the cache was unreachable, so the cached vectors expire with their TTL.
+
+The memory itself, its versions, source events and index entries are gone in either case. The dashboard shows an
+incomplete deletion as a warning.
 
 `forget_session` removes a session's turns, its working memory and its consolidation checkpoint.
 

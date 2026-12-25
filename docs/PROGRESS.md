@@ -13,6 +13,7 @@ Plan: `docs/audit/MIGRATION_PLAN.md` (revision 2).
 | 5. Documentation | done | `2418176`, `41b4df0` |
 | 6. Independent review fixes | done | `aafa861` (details under "Review fixes") |
 | 7. Codebase cleanup and maintainability | done | `391dfaf` … `500c854`; see `CLEANUP_REPORT.md` |
+| 7a. Phase 7 review fixes | done | `da6e56a` … `c66b813`; see "Phase 7 review fixes" |
 
 (Commit ids are those on `origin/unify/single-engine`; an earlier version of this table listed ids
 from a local history that was rebuilt before pushing.)
@@ -198,6 +199,61 @@ Verification (25 Dec 2026):
 | Remaining warnings | 6, all the pre-existing Starlette `TestClient` per-request-cookie deprecation in `test_firebase.py` |
 | Re-verification from a clean run (same day, after `aafa861`) | identical results: full suite 210 passed / 5 skipped; Redis-backed tests 61 passed / 1 skipped; Spanner emulator 6 passed; in-process 143 / 72; core-only 133 / 76; dashboard and landing builds pass; supplied review file SHA-256 `b56be111…54fd5dc`, identical to the reviewer's copy |
 
+## Phase 7 review fixes (independent review of `4354344`)
+
+The reviewer supplied `tests/everstate/test_everstate_phase7_review.py` (unmodified): 10 cases across the
+in-process and Redis backends. All 10 failed on `4354344` and pass now. `tests/everstate/test_phase7_followups.py`
+adds 20 edge cases, of which 18 fail on `4354344`; the 2 that pass guard that valid cache hits are still served.
+A Spanner emulator test covers the same fixes on Spanner.
+
+| # | Finding | Root cause | Fix |
+|---|---|---|---|
+| 1 | Cached recall explanations keep deleted suppressed memories when invalidation fails | Cache-hit validation checked only the returned memories, not the suppressed ones in the explanation | Suppressed memories are validated the same way (`engine.py:_cache_still_valid`) |
+| 2 | Receipts claim recall-cache invalidation that failed; embedding-cache deletion failures are silent | `forget` ignored `bump_generation`'s result and hard-coded `recall_cache: 1`; `SafeCache.delete` turns errors into "0 removed" | `DeletionReceipt.incomplete`; `recall_cache` is 0 on failure; `SafeCache.delete_reliably` returns None when the cache is unreachable; shown in the audit event, the API and the dashboard |
+| 3, 4 | Recreating a deleted team or agent with the same id reattaches its memories | Memories are keyed by `team:<id>` / `agent:<id>`; deletion removed only the directory record | Deletion retires the id: a tombstone that grants nothing, reuse refused (409), memories kept for tenant admins; all transitions through one atomic `Directory.update` (`domain/directory.py`) |
+| 5 | Pending counts show 0 after a partial consolidation | Counted observations newer than the last run's audit event, not what the checkpoint still holds | `sessions()` counts with `Checkpoint.select`, the rule the next run uses |
+
+Also: `baseUrl` was removed from `web/tsconfig.app.json`. The `@/*` path still type-checks; Vite never had an alias for it,
+and no source uses it.
+
+Design decision (teams and agents): I considered three options.
+- **Cascade-delete the memories:** rejected. Deleting a directory record must not silently destroy data.
+- **Per-incarnation scope ids:** rejected. It changes scope keys everywhere, which is a redesign.
+- **Permanent tombstones:** chosen. They are race-free on every backend, because the decision lives in one document's
+  atomic update, even for a write that was authorised just before the deletion.
+
+The cost is that ids cannot be reused.
+
+Verification (25 Dec 2026):
+
+| Check | Before (`4354344`) | After |
+|---|---|---|
+| Phase 7 review file (in-process + Redis) | 10 failed | 10 passed |
+| New edge cases (`test_phase7_followups.py`) | 18 failed, 2 passed | 20 passed |
+| Full suite (in-process + Redis 8.2 + Spanner emulator) | 219 passed, 5 skipped (before the new files) | 250 passed, 5 skipped |
+| Redis-backed tests (`-k redis`) | 63 passed, 1 skipped | 78 passed, 1 skipped |
+| Spanner emulator tests | 6 passed | 7 passed |
+| In-process only | 150 passed, 74 skipped | 165 passed, 90 skipped |
+| Core-only install | 140 passed, 78 skipped | 155 passed, 94 skipped |
+| First review file (`test_everstate_review.py`) | byte-identical, 5 passed | byte-identical, 5 passed |
+
+The 5 skips in the full run need Ollama, Qdrant or Pinecone, or several separate engine processes.
+The dashboard type check and build pass, and so does the landing build. Over HTTP I checked chat, a partial-batch
+pending count, promote, recall, a forget receipt and the team lifecycle (409 on reuse, 403 for a former member, data
+still visible to a tenant admin). A headless walkthrough of all 11 dashboard views ran with no errors except the
+expected 401 before sign-in.
+
+Remaining limitations from this round:
+- **Retired ids are permanent and their tombstones are never cleaned up.** Reusing a name means choosing a new id.
+  An operator who deletes a tombstone by hand re-enables reuse, and with it reattachment if the memories remain.
+- **A write authorised just before a concurrent team deletion can still land in the retired scope.** It is not
+  exposed: only tenant admins can see it, and the id cannot be reused.
+- **A failed embedding-cache removal is reported, not retried.** The vectors expire with their 7-day TTL.
+  A failed recall-cache bump is also not retried. Cache-hit re-validation keeps deleted content out of recall either way.
+- **The `sessions()` pending count reads one checkpoint document per listed session** (at most `limit`, default 100).
+  It also reads only the newest 20,000 events, so for larger histories the counts are lower bounds.
+
+
 ## Known limitations and remaining work
 
 - **Contended writes on Redis.** `WATCH` retries reach about 30–60 writes/s for 40 concurrent writers of one
@@ -215,10 +271,11 @@ Verification (25 Dec 2026):
 - **Cached recalls can omit new memories for up to 60 s** if invalidation fails while Redis is unhealthy
   (they can no longer show removed ones).
 - **Deleted content's cached embedding vectors** stay until their TTL (7 days) if the cache is unreachable during
-  `forget`. `SafeCache` reports 0 removed, and the receipt does not say that removal failed.
+  `forget`. The receipt now reports this in `incomplete` (see "Phase 7 review fixes"), but nothing retries later.
 - **Redis event log reads** scan the tenant's stream from `since − 60 s` to the end: fine at the `redis` profile's
   scale, not for very large tenants.
 - **Consolidation is synchronous** in the request. Move it to a queue if p95 end-session exceeds about 15 s.
-- **Deleting a team** removes the team record, not the team's memories (tenant admins can still review or delete them).
+- **Deleting a team or agent** retires its id permanently and keeps its memories for tenant admins to review or delete.
+  A retired id can never be reused, even after its memories are deleted. Recreating it raises 409; choose a new id.
 - **The dashboard has no automated UI tests.** It was verified by type-check, build and a scripted headless walkthrough.
 - **Local developer login sessions** live in process memory and are lost on restart (development only).
