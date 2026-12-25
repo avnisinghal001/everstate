@@ -21,6 +21,7 @@ from everstate.domain import (
     AGENT, API_KEY, GLOBAL_TENANT, TEAM, Agent, ApiKey, Conflict, DeletionReceipt, Event, Forbidden, Memory,
     MemoryKind, MemoryStatus, NotFound, RecallResult, Scope, ScopeLevel, Team, valid_id,
 )
+from everstate.domain.checkpoint import CHECKPOINT_KIND, Checkpoint, checkpoint_id
 from everstate.domain.directory import create_once, live, retire
 from everstate.engine import Everstate
 from everstate.pipeline import ConsolidationState
@@ -239,12 +240,20 @@ class MemoryService:
             row["first_ts"], row["last_ts"] = min(row["first_ts"], e.ts), max(row["last_ts"], e.ts)
             if not row["preview"] and e.payload.get("role", "user") == "user":
                 row["preview"] = str(e.payload.get("text", ""))[:120]
+        rows = sorted(out.values(), key=lambda r: r["last_ts"], reverse=True)[:limit]
+        # Pending = what the next consolidation would still read: the session checkpoint's own
+        # selection rule, not "newer than the last run" (a run capped by the batch limit leaves
+        # older events unprocessed, and late events can arrive behind the cursor).
+        observations: dict[str, list[Event]] = {}
         for e in events:
             if e.kind == "observation" and e.session_id and e.session_id.startswith(prefix):
-                row = out[e.session_id[len(prefix):]]
-                if row["consolidated_at"] is None or e.ts > row["consolidated_at"]:
-                    row["pending_events"] += 1
-        return sorted(out.values(), key=lambda r: r["last_ts"], reverse=True)[:limit]
+                observations.setdefault(e.session_id, []).append(e)
+        for row in rows:
+            key = prefix + row["session_id"]
+            doc = await self.es.rt.directory.get(self.tenant, CHECKPOINT_KIND, checkpoint_id(self.email, key))
+            checkpoint = Checkpoint.from_doc(key, doc)
+            row["pending_events"] = len(checkpoint.select(observations.get(key, []), limit=len(events)))
+        return rows
 
     async def session_events(self, session: str, limit: int = 500) -> list[Event]:
         key = self.principal.session_key(session)
