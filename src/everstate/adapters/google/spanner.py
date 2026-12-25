@@ -78,6 +78,23 @@ _STR = param_types.STRING
 _STR_ARRAY = param_types.Array(param_types.STRING)
 
 
+async def _delete_existing(db: Any, table: str, id_column: str, tenant_id: str, ids: Sequence[str]) -> int:
+    """Delete rows (TenantId, <id_column>) in one transaction; return how many existed."""
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return 0
+    sql = f"SELECT {id_column} FROM {table} WHERE TenantId = @tenant AND {id_column} IN UNNEST(@ids)"
+
+    def tx(transaction: Any) -> int:
+        existing = [r[0] for r in transaction.execute_sql(sql, params={"tenant": tenant_id, "ids": ids},
+                                                          param_types={"tenant": _STR, "ids": _STR_ARRAY})]
+        if existing:
+            transaction.delete(table, KeySet(keys=[[tenant_id, i] for i in existing]))
+        return len(existing)
+
+    return await run_sync(db.run_in_transaction, tx)
+
+
 class SpannerMemoryStore:
     def __init__(self, database: Any, table: str) -> None:
         self._db = database
@@ -200,19 +217,7 @@ class SpannerMemoryStore:
         return await self._query(sql, params, types)
 
     async def delete(self, tenant_id: str, ids: Sequence[str]) -> int:
-        ids = list(dict.fromkeys(ids))
-        if not ids:
-            return 0
-        sql = f"SELECT MemoryId FROM {self._table} WHERE TenantId = @tenant AND MemoryId IN UNNEST(@ids)"
-
-        def tx(transaction: Any) -> int:
-            existing = [r[0] for r in transaction.execute_sql(sql, params={"tenant": tenant_id, "ids": ids},
-                                                              param_types={"tenant": _STR, "ids": _STR_ARRAY})]
-            if existing:
-                transaction.delete(self._table, KeySet(keys=[[tenant_id, i] for i in existing]))
-            return len(existing)
-
-        return await run_sync(self._db.run_in_transaction, tx)
+        return await _delete_existing(self._db, self._table, "MemoryId", tenant_id, ids)
 
     async def health(self) -> Mapping[str, Any]:
         def ping() -> bool:
@@ -327,19 +332,7 @@ class SpannerEventLog:
         return await run_sync(run)
 
     async def delete(self, tenant_id: str, ids: Sequence[str]) -> int:
-        ids = list(dict.fromkeys(ids))
-        if not ids:
-            return 0
-        sql = f"SELECT EventId FROM {self._table} WHERE TenantId = @tenant AND EventId IN UNNEST(@ids)"
-
-        def tx(transaction: Any) -> int:
-            existing = [r[0] for r in transaction.execute_sql(sql, params={"tenant": tenant_id, "ids": ids},
-                                                              param_types={"tenant": _STR, "ids": _STR_ARRAY})]
-            if existing:
-                transaction.delete(self._table, KeySet(keys=[[tenant_id, i] for i in existing]))
-            return len(existing)
-
-        return await run_sync(self._db.run_in_transaction, tx)
+        return await _delete_existing(self._db, self._table, "EventId", tenant_id, ids)
 
 
 class SpannerDirectory:
