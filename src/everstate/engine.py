@@ -219,12 +219,14 @@ class Everstate:
         return max(1, math.floor(ttl))
 
     async def _cache_still_valid(self, cached: RecallResult) -> bool:
-        """A cached recall is served only if every memory in it is still ACTIVE, unexpired and
-        stored unchanged in the same scope. This makes the cache safe even when invalidation
-        fails (e.g. the generation bump was lost while Redis was unhealthy): a deleted,
-        superseded or expired memory is never served from cache. A memory written since the
-        entry was cached can still be missing until the entry's TTL ends."""
-        memories = [sm.memory for sm in cached.memories]
+        """A cached recall is served only if every memory in it, returned or suppressed, is still
+        ACTIVE, unexpired and stored unchanged in the same scope. Suppressed memories count too:
+        the explanation carries their full content. This makes the cache safe even when
+        invalidation fails (e.g. the generation bump was lost while Redis was unhealthy): a
+        deleted, superseded or expired memory is never served from cache, not even as an
+        explanation. A memory written since the entry was cached can still be missing until the
+        entry's TTL ends."""
+        memories = [*(sm.memory for sm in cached.memories), *(s.memory for s in cached.suppressed)]
         if any(m.expired for m in memories):
             return False
         if not memories:
@@ -421,25 +423,36 @@ class Everstate:
         requested = list(dict.fromkeys([*ids, *(m.id for m in rows)]))
         older = [m.id for m in targets if m.id not in set(requested)]
         planes: dict[str, int] = {}
+        incomplete: list[str] = []
         try:
             if cascade:
                 event_ids = sorted({e for m in targets for e in m.provenance.event_ids})
                 planes["events"] = await self.rt.events.delete(tenant_id, event_ids) if event_ids else 0
                 forget_vectors = getattr(self.rt.embedder, "forget", None)
-                planes["embedding_cache"] = await forget_vectors([m.content for m in targets]) if forget_vectors else 0
+                removed = await forget_vectors([m.content for m in targets]) if forget_vectors else 0
+                planes["embedding_cache"] = removed or 0
+                if removed is None:      # cache unreachable: cached vectors expire with their TTL
+                    incomplete.append("embedding_cache")
             planes["index"] = await self.rt.index.delete(tenant_id, [*older, *requested])
             removed_older = await self.rt.store.delete(tenant_id, older) if older else 0
             planes["store"] = removed_older + await self.rt.store.delete(tenant_id, requested)
             planes["versions"] = removed_older
         finally:
-            await self.rt.bump_generation(tenant_id)
-        planes["recall_cache"] = 1  # the generation bump makes every cached recall for the tenant unreachable
+            invalidated = await self.rt.bump_generation(tenant_id) is not False
+        # 1 = every cached recall for the tenant became unreachable. 0 = the bump failed: cached
+        # recalls are still re-validated against the store, so the deleted memory is never served,
+        # but the receipt must not claim the invalidation happened.
+        planes["recall_cache"] = 1 if invalidated else 0
+        if not invalidated:
+            incomplete.append("recall_cache")
         await self._append(Event(tenant_id=tenant_id, kind="forget", actor=actor, payload={
             "memory_ids": [*older, *requested],
             "key_hashes": sorted({hashlib.sha256(m.key.encode()).hexdigest()[:16] for m in targets}),
             "planes": planes,
+            "incomplete": incomplete,
         }))
-        return DeletionReceipt(tenant_id, tuple(m.id for m in targets) or tuple(ids), planes)
+        return DeletionReceipt(tenant_id, tuple(m.id for m in targets) or tuple(ids), planes,
+                               incomplete=tuple(incomplete))
 
     async def forget_session(self, tenant_id: str, actor: str, session_id: str) -> int:
         """Delete every event `actor` recorded in a session (observations and run markers) and its
