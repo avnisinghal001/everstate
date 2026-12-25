@@ -58,7 +58,7 @@ export function DirectoryPanel({ onChange }: PanelProps) {
               <div className="row-between">
                 <div className="row" style={{ gap: 6 }}><strong>{t.name}</strong><span className="mono muted">team:{t.id}</span></div>
                 {canManage ? <Button size="sm" variant="ghost" icon="delete" loading={busy === `del-${t.id}`}
-                  onClick={() => run(`del-${t.id}`, () => api.teams.remove(t.id), "Team deleted")} aria-label="Delete team" /> : null}
+                  onClick={() => run(`del-${t.id}`, () => api.teams.remove(t.id), "Team deleted; its id is retired and cannot be reused")} aria-label="Delete team" /> : null}
               </div>
               <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                 {t.members.map((m) => (
@@ -111,7 +111,7 @@ export function DirectoryPanel({ onChange }: PanelProps) {
             </div>
             {a.owner === email || me?.is_admin ? (
               <Button size="sm" variant="ghost" icon="delete" loading={busy === `adel-${a.id}`}
-                onClick={() => run(`adel-${a.id}`, () => api.agents.remove(a.id), "Agent removed")} aria-label="Remove agent" />
+                onClick={() => run(`adel-${a.id}`, () => api.agents.remove(a.id), "Agent removed; its id is retired and cannot be reused")} aria-label="Remove agent" />
             ) : null}
           </div>
         ))}

@@ -21,6 +21,7 @@ from everstate.domain import (
     AGENT, API_KEY, GLOBAL_TENANT, TEAM, Agent, ApiKey, Conflict, DeletionReceipt, Event, Forbidden, Memory,
     MemoryKind, MemoryStatus, NotFound, RecallResult, Scope, ScopeLevel, Team, valid_id,
 )
+from everstate.domain.directory import create_once, live, retire
 from everstate.engine import Everstate
 from everstate.pipeline import ConsolidationState
 from everstate.policy import Action, Decision, Facts, Principal, authorize, normalize_email, resolve_tenant
@@ -291,11 +292,11 @@ class MemoryService:
 
     # ------------------------------------------------------------------ directory: teams
     async def team(self, team_id: str) -> Team | None:
-        doc = await self.es.rt.directory.get(self.tenant, TEAM, team_id)
+        doc = live(await self.es.rt.directory.get(self.tenant, TEAM, team_id))
         return Team.from_dict(doc) if doc else None
 
     async def teams(self) -> list[Team]:
-        return [Team.from_dict(d) for d in await self.es.rt.directory.list(self.tenant, TEAM)]
+        return [Team.from_dict(d) for d in await self.es.rt.directory.list(self.tenant, TEAM) if live(d)]
 
     def _same_tenant(self, emails: Iterable[str]) -> list[str]:
         out = []
@@ -313,12 +314,8 @@ class MemoryService:
         team = Team(id=ident, name=name.strip() or ident, members=frozenset({self.email}),
                     admins=frozenset({self.email}), created_by=self.email)
 
-        def create(current: dict[str, Any] | None) -> dict[str, Any]:
-            if current is not None:
-                raise Conflict(f"team {ident!r} already exists")
-            return team.to_dict()
-
-        await self.es.rt.directory.update(self.tenant, TEAM, ident, create)
+        await self.es.rt.directory.update(self.tenant, TEAM, ident,
+                                          lambda current: create_once(current, team.to_dict(), what=f"team {ident!r}"))
         return team
 
     async def update_team(self, team_id: str, *, add_members: Sequence[str] = (), remove_members: Sequence[str] = (),
@@ -329,7 +326,7 @@ class MemoryService:
         add_a, rm_a = set(self._same_tenant(add_admins)), set(map(normalize_email, remove_admins))
 
         def apply(current: dict[str, Any] | None) -> dict[str, Any]:
-            if current is None:
+            if live(current) is None:
                 raise NotFound(f"no team {team_id!r}")
             team = Team.from_dict(current)
             admins = (team.admins | add_a) - rm_a
@@ -342,33 +339,41 @@ class MemoryService:
         return Team.from_dict(await self.es.rt.directory.update(self.tenant, TEAM, team_id, apply) or {})
 
     async def delete_team(self, team_id: str) -> bool:
-        """Removes the team record. Its memories stay; tenant admins can still review or delete them."""
+        """Retire the team: its id can never be reused (so nobody inherits its memories). The
+        memories stay; tenant admins can still review or delete them. False if no such team."""
         await self.check(Action.DELETE, Scope(ScopeLevel.TEAM, team_id))
-        return await self.es.rt.directory.delete(self.tenant, TEAM, team_id)
+        return await self._retire(TEAM, team_id)
+
+    async def _retire(self, kind: str, ident: str) -> bool:
+        retired: list[bool] = []
+
+        def apply(current: dict[str, Any] | None) -> dict[str, Any] | None:
+            retired.append(live(current) is not None)
+            return retire(current, by=self.email) if retired[-1] else current
+
+        await self.es.rt.directory.update(self.tenant, kind, ident, apply)
+        return retired[-1]
 
     # ------------------------------------------------------------------ directory: agents
     async def agent(self, agent_id: str) -> Agent | None:
-        doc = await self.es.rt.directory.get(self.tenant, AGENT, agent_id)
+        doc = live(await self.es.rt.directory.get(self.tenant, AGENT, agent_id))
         return Agent.from_dict(doc) if doc else None
 
     async def agents(self) -> list[Agent]:
-        return [Agent.from_dict(d) for d in await self.es.rt.directory.list(self.tenant, AGENT)]
+        return [Agent.from_dict(d) for d in await self.es.rt.directory.list(self.tenant, AGENT) if live(d)]
 
     async def register_agent(self, agent_id: str, name: str = "", description: str = "") -> Agent:
         ident = valid_id(agent_id)
         agent = Agent(id=ident, name=name.strip() or ident, owner=self.email, description=description.strip()[:500])
 
-        def create(current: dict[str, Any] | None) -> dict[str, Any]:
-            if current is not None:
-                raise Conflict(f"agent {ident!r} already exists")
-            return agent.to_dict()
-
-        await self.es.rt.directory.update(self.tenant, AGENT, ident, create)
+        await self.es.rt.directory.update(self.tenant, AGENT, ident,
+                                          lambda current: create_once(current, agent.to_dict(), what=f"agent {ident!r}"))
         return agent
 
     async def delete_agent(self, agent_id: str) -> bool:
+        """Retire the agent (same lifecycle as teams: the id is never reused, memories are kept)."""
         await self.check(Action.DELETE, Scope(ScopeLevel.AGENT, agent_id))
-        return await self.es.rt.directory.delete(self.tenant, AGENT, agent_id)
+        return await self._retire(AGENT, agent_id)
 
     # ------------------------------------------------------------------ API keys
     async def create_api_key(self, name: str) -> tuple[ApiKey, str]:
