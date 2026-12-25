@@ -5,12 +5,12 @@ Plan: `docs/audit/MIGRATION_PLAN.md` (revision 2).
 
 | Phase | Status | Commits |
 |---|---|---|
-| 0. Revised migration plan | done | `5558f43` |
-| 1. Core correctness and security | done | `7336f9c`, `f80337e` |
-| 2. Unified integrations | done | `a711238`, `6c974be` |
-| 3. Legacy removal and cleanup | done | `fd2de9e` |
-| 4. Testing, benchmarking and validation | done (with the gaps listed below) | `22ce78f` |
-| 5. Documentation | done | final commit |
+| 0. Revised migration plan | done | `42aadf0` |
+| 1. Core correctness and security | done | `50884d9`, `cb80902` |
+| 2. Unified integrations | done | `dfdf2cb`, `8617f64` |
+| 3. Legacy removal and cleanup | done | `f3cfd73` |
+| 4. Testing, benchmarking and validation | done (with the gaps listed below) | `e0002c4` |
+| 5. Documentation | done | `4ff59d6` |
 
 Final verification, 25 Dec 2026:
 
