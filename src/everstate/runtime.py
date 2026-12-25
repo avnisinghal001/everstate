@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from everstate.config import Settings
 from everstate.ports import LLM, Cache, Directory, Embedder, EventLog, MemoryStore, Researcher, VectorIndex
 from everstate.registry import BuildContext
 
+log = logging.getLogger("everstate.runtime")
 COMPONENTS = ("embedder", "llm", "store", "index", "cache", "events", "directory", "researcher")
 
 
@@ -26,6 +28,7 @@ class Runtime:
     directory: Directory
     researcher: Researcher
     ctx: BuildContext
+    invalidation_failures: int = field(default=0)
 
     # ------------------------------------------------------------ cache generations
     # Every write replaces the tenant's generation token; recall cache keys embed it, so all
@@ -43,8 +46,22 @@ class Runtime:
         await self.cache.set(self._gen_key(tenant_id), token.encode())
         return token
 
-    async def bump_generation(self, tenant_id: str) -> None:
-        await self.cache.set(self._gen_key(tenant_id), uuid.uuid4().hex.encode())
+    async def bump_generation(self, tenant_id: str) -> bool:
+        """Invalidate every cached recall for the tenant. Returns False if the cache could not be
+        updated after retries. That is not a correctness hole: cache hits are re-validated against
+        the store, so deleted, superseded or expired memories are never served; the cost is that
+        memories written meanwhile can be missing from cached recalls until the entry's TTL ends."""
+        key, token = self._gen_key(tenant_id), uuid.uuid4().hex.encode()
+        reliable = getattr(self.cache, "set_reliably", None)
+        if reliable is None:
+            await self.cache.set(key, token)
+            return True
+        ok = await reliable(key, token)
+        if not ok:
+            self.invalidation_failures += 1
+            log.error("recall-cache invalidation failed for tenant %s; cached recalls may omit new memories "
+                      "for up to %ss", tenant_id, self.settings.recall.cache_ttl_seconds)
+        return ok
 
     async def health(self) -> Mapping[str, Any]:
         out: dict[str, Any] = {"config": self.settings.describe()}
@@ -57,6 +74,7 @@ class Runtime:
                 out[name] = {"ok": False, "error": str(exc)}
         out["ok"] = all(v.get("ok", True) for k, v in out.items() if isinstance(v, dict) and k != "config")
         out["ephemeral"] = self.settings.ephemeral_ports()
+        out["cache_invalidation_failures"] = self.invalidation_failures
         return out
 
     async def aclose(self) -> None:

@@ -105,8 +105,20 @@ out-of-scope one.
 **Cache coherence.** Each write replaces the tenant's random *generation token*, which is part
 of every recall-cache key. Invalidation therefore costs O(1), and a lost or evicted token can
 never resurrect old entries. The cache is wrapped in `SafeCache`: if Redis fails, reads become
-misses and writes become no-ops. If the bump itself fails, entries can be stale for at most the
-cache TTL (60 s).
+misses and writes become no-ops. The bump is retried briefly, and failures are logged and
+counted in `/api/v2/health` (`cache_invalidation_failures`).
+
+Invalidation is an optimisation, not the safety mechanism. Every cache hit is re-validated with
+one `get_many` on the store: each cached memory must still exist, be ACTIVE and unexpired, and
+have the same scope, version and content. Otherwise the hit is discarded and recall recomputes.
+An entry's TTL is also capped at its earliest-expiring memory. So even when invalidation fails,
+the cache never serves a deleted, superseded or expired memory. What it *can* do is omit a memory
+written since the entry was cached, for at most the TTL (60 s). The cost is one point read per
+cache hit.
+
+**Partial batch failure.** If one `(scope, key)` slot of a batch fails, the slots that committed
+still go through `index`, `invalidate` and `emit` before the error is raised to the caller. A failed
+`memory.written` audit append is logged and never turns a committed write into a reported failure.
 
 ## Read path
 
@@ -135,10 +147,20 @@ consolidate: load_events → extract (LLM, JSON schema) → ground → gate → 
 ```
 
 - **Only the caller's own observations** in the requested sessions are read, filtered by actor and session.
-- **Incremental and idempotent.** Each `(actor, session)` has a high-water mark, stored as the last
-  `consolidation` event. A run reads only later events, with a 1 ms tie window and an id set.
-  - Retrying after success: no LLM call, no new proposals.
-  - Retrying after an LLM failure: the same events are reprocessed.
+- **Checkpoint and lease** (`domain/checkpoint.py`, stored through the atomic `Directory.update`).
+  Each `(actor, session)` has a checkpoint document:
+  - **Cursor:** events are ordered by `(ts, id)` on every adapter. The checkpoint keeps the highest
+    processed timestamp plus the ids processed in the trailing 5 s window. A run re-reads from
+    `cursor − 5 s` and drops those ids, so events sharing a timestamp across batch boundaries are
+    neither skipped nor repeated. An event that arrives late with a timestamp up to 5 s older than
+    the cursor (clock skew between replicas) is still processed once.
+  - **Lease:** a run claims the checkpoint before reading. A concurrent run for the same session gets
+    `Conflict` (HTTP 409) instead of proposing the same memories twice. The cursor advances only if
+    the run still holds the lease after its proposals are stored. A crashed run's lease expires after
+    `timeout × (retries + 1) + 60 s`.
+  - **Failure:** any failure (an unparseable or schema-less model reply, a store error) releases the
+    lease without advancing, so a retry sees the same events. Retrying after success makes no LLM
+    call and creates no proposals.
 - **Grounding.** The evidence quote must appear in **user-authored** events. Assistant turns are
   context, never evidence. Each proposal's provenance lists the specific events that contain its
   quote.
@@ -148,13 +170,17 @@ consolidate: load_events → extract (LLM, JSON schema) → ground → gate → 
 
 ## Deletion and retention
 
-`forget(ids)` deletes the memory and every older version it supersedes. It also deletes the
-source events its provenance names and its cached embedding vectors, and bumps the generation.
+`forget(ids)` deletes the memory and every older version of the same `(scope, key)` (found by
+version number, so a chain broken by an earlier failure cannot orphan a version). It also deletes
+the source events its provenance names and its cached embedding vectors, and bumps the generation.
+Dependents go first and the requested rows last: events, cached vectors, index entries, older
+versions, then the memory itself. If a step fails, the anchor row still exists, so retrying
+`forget` with the same ids completes the deletion. Every step is idempotent.
 It writes a `forget` event that holds only ids and key hashes, never content. The receipt
 reports counts per plane:
 `store`, `index`, `versions`, `events`, `embedding_cache`, `recall_cache`.
 
-`forget_session` removes a session's turns and working memory.
+`forget_session` removes a session's turns, its working memory and its consolidation checkpoint.
 
 Retention:
 - Observations expire after `EVERSTATE_RETENTION_OBSERVATION_DAYS` (default 30). Spanner and

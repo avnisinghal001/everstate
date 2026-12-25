@@ -63,6 +63,7 @@ class RedisEventLog:
     """
 
     _BATCH = 500
+    _SKEW_MARGIN = 60.0   # seconds
 
     def __init__(self, client: Any, keys: Keys, maxlen: int) -> None:
         self._r, self._k, self._maxlen = client, keys, maxlen
@@ -92,8 +93,10 @@ class RedisEventLog:
     async def read(self, tenant_id: str, *, kinds: Sequence[str] | None = None, since_ts: float | None = None,
                    session_id: str | None = None, actor: str | None = None, limit: int = 1000,
                    newest: bool = False) -> list[Event]:
-        # Stream ids are append times in ms: start a little before since_ts, filter exactly below.
-        start = f"{max(0, int(since_ts * 1000) - 1)}" if since_ts else "-"
+        # Stream ids are the Redis server's append times, not event timestamps: start the scan a
+        # margin before since_ts (app/server clock skew), filter exactly, and keep scanning to the
+        # end, because append order is not timestamp order and "oldest `limit`" must be exact.
+        start = f"{max(0, int((since_ts - self._SKEW_MARGIN) * 1000))}" if since_ts else "-"
         kind_set = set(kinds) if kinds else None
         out: list[Event] = []
         async for _, ev in self._scan(tenant_id, start):
@@ -101,9 +104,7 @@ class RedisEventLog:
                     and (session_id is None or ev.session_id == session_id)
                     and (actor is None or ev.actor == actor) and not ev.expired):
                 out.append(ev)
-                if not newest and len(out) >= limit:
-                    break
-        out.sort(key=lambda e: e.ts)
+        out.sort(key=lambda e: (e.ts, e.id))
         return out[-limit:] if newest else out[:limit]
 
     async def delete(self, tenant_id: str, ids: Sequence[str]) -> int:

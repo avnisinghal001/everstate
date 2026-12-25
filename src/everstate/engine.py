@@ -28,11 +28,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import time
+import uuid
 from typing import Any, Mapping, Sequence
 
 from everstate.config import Settings
 from everstate.container import build_runtime
+from everstate.domain.checkpoint import CHECKPOINT_KIND, Checkpoint, checkpoint_id, claim, commit, release
 from everstate.domain import (
     Conflict, DeletionReceipt, Event, Memory, MemoryKind, MemoryStatus, NotFound, Provenance, RecallQuery,
     RecallResult, Scope, ScopeLevel, ScoredMemory, Suppressed, TenantViolation,
@@ -122,11 +125,14 @@ class Everstate:
 
     async def _run_remember(self, tenant_id: str, state: RememberState) -> RememberState:
         try:
-            return await self._remember.run(state)
+            state = await self._remember.run(state)
         finally:
             # A failure after a partial commit must still invalidate cached recalls.
             if state.written or state.superseded:
                 await self.rt.bump_generation(tenant_id)
+        if state.errors:   # some slots failed; the committed ones were indexed and invalidated above
+            raise state.errors[0]
+        return state
 
     # ------------------------------------------------------------------ write path
     async def remember(
@@ -184,7 +190,9 @@ class Everstate:
                             kinds=tuple(kinds) if kinds else None, min_similarity=min_similarity)
         cache_key = await self._recall_cache_key(query) if use_cache else None
         if cache_key and (raw := await self.rt.cache.get(cache_key)):
-            return self._from_cache(query, raw, started)
+            cached = self._from_cache(query, raw, started)
+            if await self._cache_still_valid(cached):
+                return cached
 
         state = await self._recall.run(RecallState(query=query, rt=self.rt))
         result = RecallResult(
@@ -193,13 +201,38 @@ class Everstate:
             trace={"stages_ms": dict(state.trace), "candidates": len(state.hits), "hydrated": len(state.memories)},
         )
         if cache_key:
-            await self.rt.cache.set(cache_key, self._to_cache(result), ttl_seconds=self.rt.settings.recall.cache_ttl_seconds)
+            await self.rt.cache.set(cache_key, self._to_cache(result), ttl_seconds=self._cache_ttl(result))
         await self._append(Event(
             tenant_id=tenant_id, kind="recall", actor="system",
             payload={"query_sha": hashlib.sha256(text.encode()).hexdigest()[:16],
                      "memory_ids": [m.memory.id for m in result.memories], "latency_ms": result.latency_ms},
         ))
         return result
+
+    def _cache_ttl(self, result: RecallResult) -> int:
+        """Never cache a result longer than its first memory lives (session working memory)."""
+        ttl = float(self.rt.settings.recall.cache_ttl_seconds)
+        expiries = [m.expires_at for m in (*(sm.memory for sm in result.memories), *(x.memory for x in result.suppressed))
+                    if m.expires_at is not None]
+        if expiries:
+            ttl = min(ttl, min(expiries) - time.time())
+        return max(1, math.floor(ttl))
+
+    async def _cache_still_valid(self, cached: RecallResult) -> bool:
+        """A cached recall is served only if every memory in it is still ACTIVE, unexpired and
+        stored unchanged in the same scope. This makes the cache safe even when invalidation
+        fails (e.g. the generation bump was lost while Redis was unhealthy): a deleted,
+        superseded or expired memory is never served from cache. A memory written since the
+        entry was cached can still be missing until the entry's TTL ends."""
+        memories = [sm.memory for sm in cached.memories]
+        if any(m.expired for m in memories):
+            return False
+        if not memories:
+            return True
+        rows = {m.id: m for m in await self.rt.store.get_many(cached.query.tenant_id, [m.id for m in memories])}
+        return all((row := rows.get(m.id)) is not None and row.status is MemoryStatus.ACTIVE and not row.expired
+                   and row.scope == m.scope and row.version == m.version and row.content == m.content
+                   for m in memories)
 
     async def _recall_cache_key(self, q: RecallQuery) -> str:
         gen = await self.rt.generation(q.tenant_id)
@@ -235,25 +268,45 @@ class Everstate:
                           min_confidence: float = 0.6) -> ConsolidationState:
         """Turn `actor`'s own observations in `session_ids` into PROPOSED memories for `target`.
 
-        Only events after each session's high-water mark are processed (idempotent retries).
-        The mark advances only after the proposals are stored.
+        Each session's checkpoint is claimed first (Conflict if another run holds it), events
+        after the cursor are processed, and the cursor advances only after the proposals are
+        stored. Any failure releases the claims without advancing, so the events are retried.
         """
-        state = await self._consolidate.run(ConsolidationState(
-            rt=self.rt, tenant_id=tenant_id, actor=actor, target=target,
-            session_ids=list(session_ids) or [None], min_confidence=min_confidence,
-        ))
-        if state.proposals:
-            state.proposals = await self.remember_many(tenant_id, actor, state.proposals)
-        for mark in state.high_water.values():
-            if not mark["events"]:
-                continue
-            await self.rt.events.append(Event(
-                tenant_id=tenant_id, kind=CONSOLIDATION_EVENT, actor=actor, scope=target, session_id=mark["session_id"],
-                payload={"high_water_ts": mark["ts"], "tail_ids": mark["tail_ids"], "events": mark["events"],
-                         "proposed": [p.id for p in state.proposals], "rejected": len(state.rejected),
-                         "model_id": state.model_id},
-            ))
-        return state
+        sessions = list(dict.fromkeys(session_ids)) or [None]
+        token = uuid.uuid4().hex
+        cfg = self.rt.settings.llm_settings
+        lease = cfg.timeout_seconds * (cfg.retries + 1) + 60.0
+        claimed: dict[str | None, Checkpoint] = {}
+        try:
+            for sid in sessions:
+                doc = await self.rt.directory.update(
+                    tenant_id, CHECKPOINT_KIND, checkpoint_id(actor, sid),
+                    lambda d, sid=sid: claim(d, session_id=sid, actor=actor, token=token, lease_seconds=lease))
+                claimed[sid] = Checkpoint.from_doc(sid, doc)
+            state = await self._consolidate.run(ConsolidationState(
+                rt=self.rt, tenant_id=tenant_id, actor=actor, target=target, session_ids=sessions,
+                min_confidence=min_confidence, checkpoints=dict(claimed)))
+            if state.proposals:
+                state.proposals = await self.remember_many(tenant_id, actor, state.proposals)
+            for mark in state.high_water.values():
+                sid, checkpoint = mark["session_id"], mark["checkpoint"]
+                await self.rt.directory.update(tenant_id, CHECKPOINT_KIND, checkpoint_id(actor, sid),
+                                               lambda d, c=checkpoint: commit(d, token=token, checkpoint=c))
+                claimed.pop(sid, None)
+                if mark["events"]:
+                    await self._append(Event(
+                        tenant_id=tenant_id, kind=CONSOLIDATION_EVENT, actor=actor, scope=target, session_id=sid,
+                        payload={"cursor_ts": checkpoint.cursor_ts, "events": mark["events"],
+                                 "proposed": [p.id for p in state.proposals], "rejected": len(state.rejected),
+                                 "model_id": state.model_id}))
+            return state
+        finally:
+            for sid in claimed:   # failed or conflicted run: give the session back untouched
+                try:
+                    await self.rt.directory.update(tenant_id, CHECKPOINT_KIND, checkpoint_id(actor, sid),
+                                                   lambda d: release(d, token=token))
+                except Exception:  # noqa: BLE001 - the lease still expires on its own
+                    log.exception("could not release the consolidation lease for %s", sid)
 
     async def end_session(self, tenant_id: str, actor: str, session_id: str, *, target: Scope,
                           min_confidence: float = 0.6) -> ConsolidationState:
@@ -339,14 +392,15 @@ class Everstate:
 
     # ------------------------------------------------------------------ deletion
     async def lineage(self, tenant_id: str, rows: Sequence[Memory]) -> list[Memory]:
-        """`rows` plus every older version they supersede (directly or transitively)."""
+        """`rows` plus every older version of the same (scope, key).
+
+        Older versions are found by version number, not only by walking `supersedes` pointers,
+        so a chain broken by an earlier interrupted deletion cannot orphan a version."""
         found: dict[str, Memory] = {m.id: m for m in rows}
         for m in rows:
-            siblings = {s.id: s for s in await self.rt.store.find(tenant_id, scopes=[m.scope], key=m.key, limit=10_000)}
-            cursor = m.supersedes
-            while cursor and cursor in siblings and cursor not in found:
-                found[cursor] = siblings[cursor]
-                cursor = siblings[cursor].supersedes
+            for s in await self.rt.store.find(tenant_id, scopes=[m.scope], key=m.key, limit=10_000):
+                if s.id not in found and s.status is MemoryStatus.SUPERSEDED and s.version < m.version:
+                    found[s.id] = s
         return list(found.values())
 
     async def forget(self, tenant_id: str, actor: str, ids: Sequence[str], *, cascade: bool = True) -> DeletionReceipt:
@@ -355,35 +409,44 @@ class Everstate:
         cascade=True (default) also deletes older versions of each memory, the source events
         its provenance names, and its cached embedding vectors. The audit trail keeps a
         content-free tombstone (ids and key hashes only).
+
+        Order matters for recovery: dependents (source events, cached vectors, index entries,
+        older versions) go first and the requested memories last. If any step fails, the
+        requested rows still exist, so retrying `forget` with the same ids finds and removes
+        everything that is left. Every step is idempotent.
         """
         rows = await self.rt.store.get_many(tenant_id, ids)
         self._guard(tenant_id, rows)
         targets = await self.lineage(tenant_id, rows) if cascade else list(rows)
-        all_ids = list(dict.fromkeys([*ids, *(m.id for m in targets)]))
+        requested = list(dict.fromkeys([*ids, *(m.id for m in rows)]))
+        older = [m.id for m in targets if m.id not in set(requested)]
         planes: dict[str, int] = {}
         try:
-            planes["index"] = await self.rt.index.delete(tenant_id, all_ids)
-            planes["store"] = await self.rt.store.delete(tenant_id, all_ids)
-            planes["versions"] = max(0, len(targets) - len(rows))
             if cascade:
                 event_ids = sorted({e for m in targets for e in m.provenance.event_ids})
                 planes["events"] = await self.rt.events.delete(tenant_id, event_ids) if event_ids else 0
                 forget_vectors = getattr(self.rt.embedder, "forget", None)
                 planes["embedding_cache"] = await forget_vectors([m.content for m in targets]) if forget_vectors else 0
+            planes["index"] = await self.rt.index.delete(tenant_id, [*older, *requested])
+            removed_older = await self.rt.store.delete(tenant_id, older) if older else 0
+            planes["store"] = removed_older + await self.rt.store.delete(tenant_id, requested)
+            planes["versions"] = removed_older
         finally:
             await self.rt.bump_generation(tenant_id)
         planes["recall_cache"] = 1  # the generation bump makes every cached recall for the tenant unreachable
         await self._append(Event(tenant_id=tenant_id, kind="forget", actor=actor, payload={
-            "memory_ids": all_ids,
+            "memory_ids": [*older, *requested],
             "key_hashes": sorted({hashlib.sha256(m.key.encode()).hexdigest()[:16] for m in targets}),
             "planes": planes,
         }))
         return DeletionReceipt(tenant_id, tuple(m.id for m in targets) or tuple(ids), planes)
 
     async def forget_session(self, tenant_id: str, actor: str, session_id: str) -> int:
-        """Delete every event `actor` recorded in a session (observations and run markers)."""
+        """Delete every event `actor` recorded in a session (observations and run markers) and its
+        consolidation checkpoint, so a later session with the same id starts clean."""
         events = await self.rt.events.read(tenant_id, session_id=session_id, actor=actor, limit=100_000)
         removed = await self.rt.events.delete(tenant_id, [e.id for e in events]) if events else 0
+        await self.rt.directory.delete(tenant_id, CHECKPOINT_KIND, checkpoint_id(actor, session_id))
         await self._append(Event(tenant_id=tenant_id, kind="forget.session", actor=actor,
                                  payload={"session_sha": hashlib.sha256(session_id.encode()).hexdigest()[:16],
                                           "events": removed}))

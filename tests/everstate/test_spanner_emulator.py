@@ -96,3 +96,31 @@ async def test_spanner_exact_knn_recall_and_cascade_delete(es):
     assert {v1.id, v2.id, proposal.id} <= set(receipt.memory_ids) and receipt.planes["events"] == 1
     assert not (await svc.recall("Which editor does Ada use for code?")).memories
     assert Scope.parse(user.key) == user
+
+
+async def test_spanner_consolidation_lease_and_equal_timestamp_cursor(database_id):
+    """Two engine replicas on one Spanner database end the same session; equal timestamps advance."""
+    import asyncio
+    import time
+
+    from everstate.domain import Conflict, Event
+
+    first, second = Everstate.from_settings(_settings(database_id)), Everstate.from_settings(_settings(database_id))
+    tenant, actor, session = f"t-{uuid.uuid4().hex[:6]}", "ada", "s1"
+    user = Scope.parse("user:ada")
+    try:
+        ts = time.time() - 5
+        for text in ["My favorite language is Python.", "My name is Ada.", "My timezone is UTC"]:
+            await first.rt.events.append(Event(tenant_id=tenant, kind="observation", actor=actor, session_id=session,
+                                               payload={"text": text}, ts=ts))
+        results = await asyncio.gather(first.end_session(tenant, actor, session, target=user),
+                                       second.end_session(tenant, actor, session, target=user),
+                                       return_exceptions=True)
+        assert all(not isinstance(r, BaseException) or isinstance(r, Conflict) for r in results), results
+        keys = sorted(p.key for p in await first.proposals(tenant, scopes=[user]))
+        assert keys == ["favorite_language", "name", "timezone"], keys          # each once, none skipped
+        again = await second.end_session(tenant, actor, session, target=user)
+        assert again.events == [] and again.proposals == []
+    finally:
+        await first.aclose()
+        await second.aclose()

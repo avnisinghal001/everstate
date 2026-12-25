@@ -44,6 +44,7 @@ class RememberState(StageState):
     superseded: list[Memory] = field(default_factory=list)    # rows marked SUPERSEDED
     duplicates: list[Memory] = field(default_factory=list)    # existing rows returned instead
     conflicts: list[str] = field(default_factory=list)        # ids whose `expect` precondition failed
+    errors: list[BaseException] = field(default_factory=list) # failed slots; raised after the pipeline
     index_errors: list[str] = field(default_factory=list)
 
 
@@ -118,9 +119,9 @@ class Persist:
             if outcome.duplicate is not None:
                 s.duplicates.append(outcome.duplicate)
             s.superseded += outcome.superseded
-        errors = [r for r in results if isinstance(r, BaseException)]
-        if errors:
-            raise errors[0]
+        # A failed slot must not strand the slots that committed: record the error and let the
+        # remaining stages index, invalidate and audit them; the engine raises it afterwards.
+        s.errors += [r for r in results if isinstance(r, BaseException)]
         return s
 
 
@@ -167,12 +168,15 @@ class Emit:
 
         async def emit(m: Memory) -> None:
             async with gate:
-                await s.rt.events.append(Event(
+                try:
+                    await s.rt.events.append(Event(
                     tenant_id=m.tenant_id, kind="memory.written", actor=s.actor, scope=m.scope,
                     session_id=m.provenance.session_id,
                     payload={"memory_id": m.id, "key": m.key, "status": m.status.value, "supersedes": m.supersedes,
                              "version": m.version},
-                ))
+                    ))
+                except Exception:  # noqa: BLE001 - the memory is committed; losing its audit line must not fail it
+                    log.exception("could not record memory.written for %s", m.id)
 
         await asyncio.gather(*(emit(m) for m in s.written))
         return s

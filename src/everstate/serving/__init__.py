@@ -81,6 +81,18 @@ class SafeCache:
         except Exception as exc:  # noqa: BLE001
             self._failed("set", exc)
 
+    async def set_reliably(self, key: str, value: bytes, *, attempts: int = 3) -> bool:
+        """For writes whose loss matters (cache invalidation): retry briefly, report the outcome."""
+        for attempt in range(attempts):
+            try:
+                await self.inner.set(key, value)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                self._failed("set", exc)
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+        return False
+
     async def delete(self, *keys: str) -> int:
         try:
             return await self.inner.delete(*keys)

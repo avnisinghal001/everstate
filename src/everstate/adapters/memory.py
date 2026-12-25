@@ -252,7 +252,7 @@ class InMemoryEventLog:
              and (since_ts is None or e.ts > since_ts)
              and (session_id is None or e.session_id == session_id)
              and (actor is None or e.actor == actor)),
-            key=lambda e: e.ts,
+            key=lambda e: (e.ts, e.id),
         )
         return out[-limit:] if newest else out[:limit]
 

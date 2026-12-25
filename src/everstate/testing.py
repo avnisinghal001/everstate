@@ -147,7 +147,8 @@ async def check_cache(cache: Cache) -> None:
 async def check_events(log: EventLog) -> None:
     """EventLog contract.
 
-    1. append-only, tenant-isolated, chronological (oldest first)
+    1. append-only, tenant-isolated, ordered by (ts, id): ties on equal timestamps are broken
+       by id, and the order does not depend on append order
     2. filters: kind, since_ts (exclusive), session_id, actor
     3. limit keeps the oldest matches, or the newest with newest=True (still chronological)
     4. expired events (expires_at in the past) are never returned
@@ -174,6 +175,22 @@ async def check_events(log: EventLog) -> None:
     assert [e.id for e in await log.read(t, limit=2, newest=True)] == [e3.id, e4.id], "newest=True keeps the newest"
     assert all(e.tenant_id == t for e in await log.read(t)), "tenant isolation violated on read"
     assert obs[0].payload == {"text": "one"} and obs[0].session_id == "s1", "fields must round-trip"
+
+    # Equal timestamps and out-of-order appends: the order is (ts, id), whatever the append order.
+    tie = _tenant()
+    base = now - 30
+    late_old = Event(tenant_id=tie, kind="observation", actor="a", payload={"text": "oldest, appended last"},
+                     id="evt_0", ts=base - 1)
+    ties = [Event(tenant_id=tie, kind="observation", actor="a", payload={"text": n}, id=f"evt_{n}", ts=base)
+            for n in ("c", "a", "b")]
+    for e in (*ties, late_old):
+        await log.append(e)
+    ordered = [e.id for e in await log.read(tie)]
+    assert ordered == ["evt_0", "evt_a", "evt_b", "evt_c"], f"read must order by (ts, id), got {ordered}"
+    assert [e.id for e in await log.read(tie, limit=2)] == ["evt_0", "evt_a"], \
+        "limit must keep the first events in (ts, id) order, not the first appended"
+    assert [e.id for e in await log.read(tie, limit=2, newest=True)] == ["evt_b", "evt_c"]
+    assert [e.id for e in await log.read(tie, since_ts=base - 1)] == ["evt_a", "evt_b", "evt_c"]
 
     assert await log.delete(other, [e1.id]) == 0, "tenant isolation violated on delete"
     assert await log.delete(t, [e1.id, "evt_missing"]) == 1, "delete must count only existing events"

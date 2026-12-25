@@ -313,7 +313,7 @@ class SpannerEventLog:
             params["actor"], types["actor"] = actor, _STR
         order = "DESC" if newest else "ASC"
         sql = (f"SELECT EventId, Ts, Kind, Actor, SessionId, ScopeKey, Payload, ExpiresAt FROM {self._table} "
-               f"WHERE {' AND '.join(where)} ORDER BY Ts {order} LIMIT @limit")
+               f"WHERE {' AND '.join(where)} ORDER BY Ts {order}, EventId {order} LIMIT @limit")
 
         def run() -> list[Event]:
             with self._db.snapshot() as snap:

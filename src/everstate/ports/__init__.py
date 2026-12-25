@@ -186,10 +186,12 @@ class Cache(Protocol):
 class EventLog(Protocol):
     """Append-only activity log, tenant-partitioned.
 
-    read() returns matching, unexpired events in chronological order (oldest first). When more
-    than `limit` match, `newest=False` keeps the oldest `limit` (for incremental processing)
-    and `newest=True` keeps the newest `limit` (for "recent activity" views). `since_ts` is
-    exclusive. delete() removes events by id and returns how many existed.
+    read() returns matching, unexpired events in (ts, id) order: chronological, with ties on
+    equal timestamps broken by id so the order is total and stable across calls. When more
+    than `limit` match, `newest=False` keeps the first `limit` in that order (for incremental
+    processing) and `newest=True` keeps the last `limit` (for "recent activity" views), still
+    returned in ascending order. `since_ts` is exclusive. delete() removes events by id and
+    returns how many existed.
     """
 
     async def append(self, event: Event) -> None: ...
@@ -210,7 +212,8 @@ class EventLog(Protocol):
 # --------------------------------------------------------------------------- directory
 @runtime_checkable
 class Directory(Protocol):
-    """Small JSON document store for authorization facts (teams, agents, API keys).
+    """Small JSON document store for coordination facts: teams, agents and API keys (who may do
+    what) and consolidation checkpoints (what was processed, who is processing it).
 
     `update` is an atomic read-modify-write: `fn` receives the current document (or None) and
     returns the new one, or None to delete it.

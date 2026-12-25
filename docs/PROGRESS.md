@@ -1,16 +1,20 @@
 # Unification progress
 
-Branch: `unify/single-engine` (local repository; `main` holds the untouched baseline snapshot).
+Branch: `unify/single-engine` (remote `origin`; not merged, not deployed).
 Plan: `docs/audit/MIGRATION_PLAN.md` (revision 2).
 
 | Phase | Status | Commits |
 |---|---|---|
-| 0. Revised migration plan | done | `42aadf0` |
-| 1. Core correctness and security | done | `50884d9`, `cb80902` |
-| 2. Unified integrations | done | `dfdf2cb`, `8617f64` |
-| 3. Legacy removal and cleanup | done | `f3cfd73` |
-| 4. Testing, benchmarking and validation | done (with the gaps listed below) | `e0002c4` |
-| 5. Documentation | done | `4ff59d6` |
+| 0. Revised migration plan | done | `b2d7e2a`, `da39d66` |
+| 1. Core correctness and security | done | `871c7c3`, `76cb045` |
+| 2. Unified integrations | done | `a2a8554`, `dbf596a` |
+| 3. Legacy removal and cleanup | done | `4efa60a` |
+| 4. Testing, benchmarking and validation | done (with the gaps listed below) | `9617faf` |
+| 5. Documentation | done | `2418176`, `41b4df0` |
+| 6. Independent review fixes | done | see "Review fixes" below |
+
+(Commit ids are those on `origin/unify/single-engine`; an earlier version of this table listed ids
+from a local history that was rebuilt before pushing.)
 
 Final verification, 25 Dec 2026:
 
@@ -41,7 +45,7 @@ Changes (engine `src/everstate`):
 | ENG-12 incomplete deletion | `forget` cascades to older versions, quoted source events, embedding-cache entries; content-free tombstone; `forget_session` | `test_forget_cascades_to_versions_sources_and_caches`, `test_forget_session_removes_events_and_working_memory`, emulator test |
 | ENG-09 / V2-01 cross-user consolidation and unchecked scopes | server-namespaced session ids, consolidation filtered by actor, `policy.authorize` + `MemoryService` | `test_policy.py` (full matrix), `test_consolidation_reads_only_the_callers_own_events`, `test_team_and_agent_scopes_require_membership` |
 | V2-03 shared `gmail.com` tenant | personal tenant unless the domain is in `EVERSTATE_ORG_DOMAINS` | `test_policy.py::test_identity_and_tenant_resolution` |
-| Idempotency of consolidation | per-(actor, session) high-water mark; retries after success are no-ops, after failure redo the work | `test_consolidation_is_incremental_and_idempotent`, `test_llm_failure_during_consolidation_leaves_events_for_a_retry` |
+| Idempotency of consolidation | per-(actor, session) checkpoint with a `(ts, id)` cursor and a lease (revised in "Review fixes"); retries after success are no-ops, after failure redo the work | `test_consolidation_is_incremental_and_idempotent`, `test_llm_failure_during_consolidation_leaves_events_for_a_retry` |
 | ENG-16 no LLM timeouts/retries | `ResilientLLM` / `ResilientEmbedder` (timeout + jittered retries on transient errors only) | `test_retries_only_transient_failures` |
 | Assistant output used as evidence | grounding only against user-authored events | `test_assistant_turns_are_never_evidence` |
 | OPS-01 in-memory profile on Cloud Run | `Settings.check_deployable` refuses ephemeral adapters when `K_SERVICE` is set | `test_architecture.py::test_cloud_run_refuses_ephemeral_adapters` |
@@ -147,15 +151,72 @@ Bugs found while exercising the real app:
 | Qdrant, Pinecone | Fakes only | Set `EVERSTATE_TEST_QDRANT_URL` / Pinecone credentials |
 | Legacy data | Not migrated, by decision (zero users; the legacy embeddings were unusable). The tables remain in Spanner/BigQuery | Drop them deliberately when no longer needed |
 
+## Review fixes (independent code review of `41b4df0`)
+
+The reviewer supplied `tests/everstate/test_everstate_review.py` (unmodified). All five tests
+failed on `41b4df0` and pass now. `tests/everstate/test_review_followups.py` adds 30 edge-case tests;
+20 of them fail on `41b4df0`, and the rest guard behaviour that was already correct.
+
+| # | Finding | Root cause | Fix |
+|---|---|---|---|
+| 1 | Interrupted deletion leaves source events behind | `forget` deleted the memory row first and its source events last. After a failure the anchor row was gone, so a retry could not find the events | Dependents first, anchor last: events → cached vectors → index → older versions → requested rows. Older versions are found by version number, not only by `supersedes` pointers (`engine.py:forget`, `lineage`) |
+| 2 | Cached recall returns expired session memories | Cache hits were returned without any check, with a TTL independent of the memories' expiry | Every hit is re-validated against the store (exists, ACTIVE, unexpired, same scope/version/content), else recomputed; the TTL is capped at the earliest expiry (`engine.py:_cache_still_valid`, `_cache_ttl`) |
+| 3 | Malformed LLM output advances the checkpoint | Unparseable output was recorded as a "rejection" and the run then saved its high-water mark | Unparseable or schema-less replies raise `LLMError`; the checkpoint advances only after proposals are stored, and any failure releases it untouched (`pipeline/consolidate.py:Extract`, `engine.py:consolidate`) |
+| 4 | Concurrent consolidation creates duplicate proposals | Nothing prevented two runs from reading the same events; dedupe was a non-atomic read | Per-(actor, session) lease claimed through the atomic `Directory.update` (asyncio lock / Redis WATCH / Spanner transaction); the second concurrent run gets `Conflict` (`domain/checkpoint.py`) |
+| 5 | Equal timestamps cause skipped or repeated observations | The checkpoint kept only the last batch's boundary ids, with a 1 ms window; adapters did not order ties; the Redis reader stopped early in stream (append) order | `(ts, id)` cursor plus the ids processed in a 5 s window; every adapter orders by `(ts, id)`; the Redis reader scans to the end from `since − 60 s`; the contract kit checks tie order and out-of-order appends |
+
+Known limitations investigated:
+- **Partial batch failure: fixed.** Committed slots are now indexed, invalidated and audited before the
+  error is raised (`test_a_failed_slot_does_not_strand_the_committed_ones`). A failed audit append no
+  longer fails a committed write.
+- **Cache invalidation failure: mitigated.**
+  - The bump is retried, and failures are logged and counted in health.
+  - Because hits are re-validated, a lost invalidation can no longer show deleted, superseded or
+    expired memories (`test_cached_recall_never_serves_a_deleted_memory_when_invalidation_fails`).
+  - What remains: a memory written meanwhile can be missing from cached recalls for up to 60 s.
+
+Design decisions:
+- Checkpoints live in the existing `Directory` port: no new table, queue or lock service, and every
+  backend already has an atomic `update`. The port docstring now says it holds coordination facts.
+- A concurrent run is refused (409), not queued or merged: simple and visible, and the caller retries.
+- Validating cache hits costs one point read per hit. Correctness of deletion beats the saved round trip.
+- Checkpoints are not migrated from the old `consolidation` events (zero users). A session consolidated
+  under the old scheme would be read from the start once; dedupe drops identical proposals.
+
+Verification (25 Dec 2026):
+
+| Check | Result |
+|---|---|
+| Supplied review tests (`test_everstate_review.py`) on `41b4df0` | 5 failed (as reported) |
+| Supplied review tests after the fixes | 5 passed |
+| Full suite, in-process + Redis 8.2 + Spanner emulator | **210 passed, 5 skipped** (Ollama ×2, live Qdrant, live Pinecone, and the replica test's in-process variant) |
+| Full suite, in-process only | 143 passed, 72 skipped |
+| Core-only install (no Google SDK, ADK or MCP) | 133 passed, 76 skipped |
+| New edge-case tests against the unfixed engine (`41b4df0`) | 20 failed, 7 passed |
+| Dashboard `npm ci` + `tsc` + `vite build`; landing build | pass |
+| Remaining warnings | 6, all the pre-existing Starlette `TestClient` per-request-cookie deprecation in `test_firebase.py` |
+
 ## Known limitations and remaining work
 
 - **Contended writes on Redis.** `WATCH` retries reach about 30–60 writes/s for 40 concurrent writers of one
   key; correctness holds. After 50 lost races the write raises `Conflict` (HTTP 409) and the client should retry.
-- **Partial batch failure.** When one slot fails, the memories that already committed are not indexed in that
-  call. They stay correct, and `reindex` repairs the index, but no `index.repair_needed` event is recorded for them.
-- **Redis event log reads** scan the tenant's stream: fine at the `redis` profile's scale, not for very large tenants.
+- **Concurrent consolidation is refused, not queued.** The second run gets 409. A run that crashes holds the
+  session for up to `timeout × (retries + 1) + 60 s` (about 4 minutes with the defaults) before its lease expires.
+- **Late events beyond the skew window.** An observation whose timestamp is more than 5 s older than the session's
+  cursor when it is written is never consolidated (a timestamp cursor cannot see it). Normal appends use the
+  current time, so this requires clock skew above 5 s or a backdated import into an already consolidated session.
+- **A lease that expires mid-run** (a model call slower than the lease) lets a second run start. The first run's
+  checkpoint commit then fails with `Conflict`, but its proposals are already stored, so near-duplicate proposals
+  are possible with a non-deterministic model. Exact duplicates are still dropped by dedupe.
+- **Partial consolidation failure across sessions.** In a multi-session run, if committing one session's checkpoint
+  fails after another committed, the failed session's events are reprocessed later; dedupe drops identical proposals.
+- **Cached recalls can omit new memories for up to 60 s** if invalidation fails while Redis is unhealthy
+  (they can no longer show removed ones).
+- **Deleted content's cached embedding vectors** stay until their TTL (7 days) if the cache is unreachable during
+  `forget`. `SafeCache` reports 0 removed, and the receipt does not say that removal failed.
+- **Redis event log reads** scan the tenant's stream from `since − 60 s` to the end: fine at the `redis` profile's
+  scale, not for very large tenants.
 - **Consolidation is synchronous** in the request. Move it to a queue if p95 end-session exceeds about 15 s.
 - **Deleting a team** removes the team record, not the team's memories (tenant admins can still review or delete them).
 - **The dashboard has no automated UI tests.** It was verified by type-check, build and a scripted headless walkthrough.
-- **The recall cache can be stale for up to 60 s** if the generation bump fails while Redis is unhealthy.
 - **Local developer login sessions** live in process memory and are lost on restart (development only).

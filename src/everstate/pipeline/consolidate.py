@@ -14,9 +14,11 @@ model id). A person or an explicit policy promotes proposals (Everstate.promote)
 Isolation and idempotency
   * Only events written by `actor` in the requested sessions are read (a session id alone is
     never enough: another user cannot plant events in your consolidation).
-  * Each (actor, session) has a high-water mark stored as the last `consolidation` event.
-    A run only processes events after it, so retrying a successful run is a no-op and a
-    retry after a failure redoes exactly the unprocessed work. Dedupe catches the rest.
+  * Each (actor, session) has a checkpoint (`everstate.domain.checkpoint`): a (ts, id) cursor
+    plus a lease. The engine claims the lease before this pipeline runs and advances the cursor
+    only after the proposals are stored, so a retry after success is a no-op, a retry after any
+    failure (including an unparseable model reply) redoes exactly the unprocessed events, and a
+    concurrent run for the same session is refused instead of proposing twice.
 """
 
 from __future__ import annotations
@@ -25,7 +27,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from everstate.domain import Event, Memory, MemoryKind, MemoryStatus, Provenance, Scope, content_hash
+from everstate.domain import Event, LLMError, Memory, MemoryKind, MemoryStatus, Provenance, Scope, content_hash
+from everstate.domain.checkpoint import Checkpoint
 from everstate.ports import LLMRequest
 from everstate.runtime import Runtime
 
@@ -60,8 +63,7 @@ For each memory give a snake_case key, one self-contained sentence, a confidence
 [0,1], and an exact quote from the log as evidence."""
 
 
-CONSOLIDATION_EVENT = "consolidation"
-_TIE_WINDOW = 0.001   # seconds: re-read this much before the high-water mark, skip ids already seen
+CONSOLIDATION_EVENT = "consolidation"   # audit record of a finished run (not the checkpoint)
 
 
 def _norm(text: str) -> str:
@@ -85,8 +87,9 @@ class ConsolidationState(StageState):
     target: Scope = None  # type: ignore[assignment]
     session_ids: list[str | None] = field(default_factory=lambda: [None])
     min_confidence: float = 0.6
+    checkpoints: dict[str | None, Checkpoint] = field(default_factory=dict)   # claimed by the engine
     events: list[Event] = field(default_factory=list)
-    high_water: dict[str, dict[str, Any]] = field(default_factory=dict)   # session -> {ts, tail_ids, events}
+    high_water: dict[str, dict[str, Any]] = field(default_factory=dict)   # session -> {checkpoint, events}
     candidates: list[dict[str, Any]] = field(default_factory=list)
     proposals: list[Memory] = field(default_factory=list)
     rejected: list[dict[str, Any]] = field(default_factory=list)
@@ -116,22 +119,16 @@ class LoadEvents:
     async def __call__(self, s: ConsolidationState) -> ConsolidationState:
         limit = s.rt.settings.retention.consolidation_event_limit
         for sid in dict.fromkeys(s.session_ids):
-            last = await s.rt.events.read(s.tenant_id, kinds=[CONSOLIDATION_EVENT], session_id=sid, actor=s.actor,
-                                          limit=1, newest=True)
-            mark = last[0].payload if last else {}
-            since = float(mark["high_water_ts"]) - _TIE_WINDOW if mark.get("high_water_ts") is not None else None
-            seen = set(mark.get("tail_ids") or ())
-            batch = [e for e in await s.rt.events.read(s.tenant_id, kinds=["observation"], session_id=sid,
-                                                       actor=s.actor, since_ts=since, limit=limit + len(seen))
-                     if e.id not in seen][:limit]
-            if batch:
-                hw = batch[-1].ts
-                tail = [e.id for e in batch if e.ts >= hw - _TIE_WINDOW]
-                s.high_water[_session_key(sid)] = {"session_id": sid, "ts": hw, "tail_ids": tail, "events": len(batch)}
-            else:
-                s.high_water[_session_key(sid)] = {"session_id": sid, "ts": None, "tail_ids": [], "events": 0}
+            checkpoint = s.checkpoints.get(sid) or Checkpoint(sid)
+            # Over-read by the ids already processed inside the window, so `limit` unprocessed
+            # events are always within reach even when many share the boundary timestamp.
+            candidates = await s.rt.events.read(s.tenant_id, kinds=["observation"], session_id=sid, actor=s.actor,
+                                                since_ts=checkpoint.since_ts, limit=limit + len(checkpoint.recent))
+            batch = checkpoint.select(candidates, limit)
+            s.high_water[_session_key(sid)] = {"session_id": sid, "checkpoint": checkpoint.advance(batch),
+                                               "events": len(batch)}
             s.events += batch
-        s.events.sort(key=lambda e: e.ts)
+        s.events.sort(key=lambda e: (e.ts, e.id))
         return s
 
 
@@ -150,11 +147,20 @@ class Extract:
         text = resp.text.strip()
         if text.startswith("```"):
             text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
+        # A reply that does not follow the schema is a failed model call, not an empty result:
+        # raising keeps the checkpoint where it was, so a healthy retry sees the same events.
         try:
-            raw = json.loads(text).get("memories", [])
-            s.candidates = [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
-        except (json.JSONDecodeError, AttributeError) as exc:
-            s.rejected.append({"reason": f"unparseable model output: {exc}", "raw": resp.text[:500]})
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise LLMError(f"{resp.model_id} returned unparseable consolidation output ({exc}): "
+                           f"{resp.text[:200]!r}") from exc
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("memories"), list):
+            raise LLMError(f"{resp.model_id} returned output without a 'memories' list: {resp.text[:200]!r}")
+        for c in parsed["memories"]:
+            if isinstance(c, dict):
+                s.candidates.append(c)
+            else:
+                s.rejected.append({"reason": "candidate is not an object", "raw": str(c)[:200]})
         return s
 
 
