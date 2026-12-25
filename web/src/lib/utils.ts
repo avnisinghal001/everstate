@@ -31,9 +31,14 @@ export function formatPercent(value: unknown, digits = 0): string {
   return `${pct.toFixed(digits)}%`;
 }
 
+function toDate(value: unknown): Date {
+  // Numbers are epoch milliseconds; strings are ISO timestamps.
+  return typeof value === "number" ? new Date(value) : new Date(String(value));
+}
+
 export function formatDate(value: unknown): string {
   if (!value) return "—";
-  const date = new Date(String(value));
+  const date = toDate(value);
   if (Number.isNaN(date.getTime())) return String(value);
   return new Intl.DateTimeFormat("en-US", {
     month: "short",
@@ -45,7 +50,7 @@ export function formatDate(value: unknown): string {
 
 export function timeAgo(value: unknown): string {
   if (!value) return "—";
-  const date = new Date(String(value));
+  const date = toDate(value);
   if (Number.isNaN(date.getTime())) return String(value);
   const diff = Date.now() - date.getTime();
   const minutes = Math.round(diff / 60_000);

@@ -14,7 +14,7 @@ function Protected({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AuthState>("loading");
   const location = useLocation();
   const navigate = useNavigate();
-  const { setEmail } = useWorkspace();
+  const { refreshMe } = useWorkspace();
 
   useEffect(() => {
     let active = true;
@@ -22,8 +22,8 @@ function Protected({ children }: { children: React.ReactNode }) {
       .me()
       .then((me) => {
         if (!active) return;
-        if (me?.email) {
-          setEmail(me.email);
+        if (me?.authenticated && me.email) {
+          void refreshMe();
           setState("authenticated");
         } else {
           setState("anonymous");

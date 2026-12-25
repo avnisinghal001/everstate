@@ -10,7 +10,7 @@ import {
 } from "react";
 import { api } from "../lib/api";
 import { useLocalStorage } from "../lib/hooks";
-import type { ScopeIds } from "../lib/types";
+import type { Me } from "../lib/types";
 
 /* ------------------------------------------------------------------ theme */
 
@@ -56,21 +56,19 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 /* -------------------------------------------------------------- workspace */
 
 interface WorkspaceContextValue {
+  /** The authenticated identity, as the server resolved it. Never chosen by the client. */
+  me: Me | null;
   email: string;
-  setEmail: (email: string) => void;
-  userId: string;
-  setUserId: (id: string) => void;
+  refreshMe: () => Promise<void>;
   sessionId: string;
   newSession: () => void;
   setSessionId: (id: string) => void;
-  scopes: ScopeIds;
-  setScopes: (next: Partial<ScopeIds>) => void;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 function createSessionId(): string {
-  return `sess-${Date.now().toString(36)}`;
+  return `chat-${Date.now().toString(36)}`;
 }
 
 export function Providers({ children }: { children: ReactNode }) {
@@ -118,77 +116,28 @@ export function Providers({ children }: { children: ReactNode }) {
     [dismiss],
   );
 
-  /* Workspace */
-  const [email, setEmail] = useLocalStorage<string>("everstate_user_email", "");
-  const [userId, setUserIdState] = useLocalStorage<string>("everstate_user_id", "");
+  /* Workspace: identity comes from /api/v2/me; only the active session id is a client choice. */
+  const [me, setMe] = useState<Me | null>(null);
   const [sessionId, setSessionIdState] = useLocalStorage<string>("everstate_session_id", createSessionId());
-  const [scopes, setScopesState] = useLocalStorage<ScopeIds>("everstate_scopes", {
-    org_id: "org:default",
-    team_id: "team:platform-eng",
-    agent_id: "agent:code-reviewer",
-    user_id: "user:developer",
-  });
-
-  /* Derive a sensible default user scope once the signed-in email is known. */
-  useEffect(() => {
-    if (!email) return;
-    if (userId && !userId.startsWith("user:current")) return;
-    const derived = `user:${email}`;
-    setUserIdState(derived);
-    setScopesState((prev) => ({ ...prev, user_id: derived }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [email]);
-
-  const setUserId = useCallback(
-    (id: string) => {
-      setUserIdState(id);
-      setScopesState((prev) => ({ ...prev, user_id: id }));
-    },
-    [setUserIdState, setScopesState],
-  );
-
-  const setScopes = useCallback(
-    (next: Partial<ScopeIds>) => {
-      setScopesState((prev) => ({ ...prev, ...next }));
-    },
-    [setScopesState],
-  );
-
   const newSession = useCallback(() => setSessionIdState(createSessionId()), [setSessionIdState]);
-
-  /* Session recovery: ask the server who we are, once. */
-  useEffect(() => {
-    let active = true;
-    api.auth
-      .me()
-      .then((me) => {
-        if (active && me?.email) setEmail(me.email);
-      })
-      .catch(() => {
-        /* unauthenticated is a valid state; the gate decides */
-      });
-    return () => {
-      active = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  const refreshMe = useCallback(async () => {
+    try {
+      setMe(await api.me());
+    } catch {
+      setMe(null); /* unauthenticated is a valid state; the route gate decides */
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshMe();
+  }, [refreshMe]);
 
   const themeValue = useMemo(() => ({ theme, setTheme, toggleTheme }), [theme, setTheme, toggleTheme]);
   const accentValue = useMemo(() => ({ accent, setAccent }), [accent, setAccent]);
   const toastValue = useMemo(() => ({ toast, dismiss }), [toast, dismiss]);
   const workspaceValue = useMemo(
-    () => ({
-      email,
-      setEmail,
-      userId,
-      setUserId,
-      sessionId,
-      newSession,
-      setSessionId: setSessionIdState,
-      scopes,
-      setScopes,
-    }),
-    [email, setEmail, userId, setUserId, sessionId, newSession, setSessionIdState, scopes, setScopes],
+    () => ({ me, email: me?.email ?? "", refreshMe, sessionId, newSession, setSessionId: setSessionIdState }),
+    [me, refreshMe, sessionId, newSession, setSessionIdState],
   );
 
   return (
