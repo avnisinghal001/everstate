@@ -12,7 +12,7 @@ Plan: `docs/audit/MIGRATION_PLAN.md` (revision 2).
 | 4. Testing, benchmarking and validation | done (with the gaps listed below) | `9617faf` |
 | 5. Documentation | done | `2418176`, `41b4df0` |
 | 6. Independent review fixes | done | `aafa861` (details under "Review fixes") |
-| 7. Codebase cleanup and maintainability | done | `391dfaf` … `c64bccc`; see `CLEANUP_REPORT.md` |
+| 7. Codebase cleanup and maintainability | done | `391dfaf` … `500c854`; see `CLEANUP_REPORT.md` |
 
 (Commit ids are those on `origin/unify/single-engine`; an earlier version of this table listed ids
 from a local history that was rebuilt before pushing.)

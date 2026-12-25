@@ -1,6 +1,6 @@
 # Phase 7 cleanup report
 
-Branch `unify/single-engine`, from `75ed31b` (baseline) to the commit that adds this report.
+Branch `unify/single-engine`, from `75ed31b` (baseline) to `500c854` plus the commit that updates this report.
 Scope: remove dead code and duplication, simplify, correct claims and stale references, with no
 new features and no intended change in behaviour. Nothing was pushed, merged or deployed, and no
 cloud resources were touched.
@@ -10,9 +10,9 @@ cloud resources were touched.
 | Measure | Before (`75ed31b`) | After | Change |
 |---|---:|---:|---:|
 | Tracked files | 190 | 194 | +4 (see §2: three new files and this report) |
-| Python lines (`src/everstate`, 51 → 52 files) | 7,467 | 7,501 | +34 |
-| Python test lines (20 → 21 files) | 2,634 | 2,697 | +63 (new tests) |
-| Test functions | 148 | 154 | +6, none removed |
+| Python lines (`src/everstate`, 51 → 52 files) | 7,467 | 7,505 | +38 |
+| Python test lines (20 → 21 files) | 2,634 | 2,715 | +81 (new tests) |
+| Test functions | 148 | 155 | +7, none removed |
 | Dashboard source lines (`web/src`) | 7,988 | 7,256 | −732 |
 | `web/src/styles/app.css` lines | 2,646 | 2,154 | −492 |
 | TypeScript / TSX lines | 686 / 4,450 | 596 / 4,300 | −240 |
@@ -20,7 +20,7 @@ cloud resources were touched.
 | Dashboard JS bundle | 433.1 kB | 388.9 kB | −10% |
 | Dashboard CSS bundle | 82.0 kB | 72.6 kB | −11% |
 | Icons registered / imported | 84 | 40 | −44 |
-| Diff over the phase (code, config, docs; excluding this report) | | | 44 files, +459 / −1,119 |
+| Diff over the phase (code, config, docs; excluding this report) | | | 49 files, +490 / −1,127 |
 
 The Python package grew slightly. It gained a session router module, two service methods and
 explanatory docstrings for the shared helpers, while losing more duplicated code than that.
@@ -93,6 +93,7 @@ pipeline-editing API, test fakes), and those were kept.
 | Two identical Spanner "select existing ids, then delete" transactions (memories, events) | `_delete_existing()` |
 | Seven copies of the dashboard's error-message helper | `lib/api.ts:errorMessage()` |
 | Research and reindex logic in route handlers (one route called the engine directly; one did its own admin check) | `MemoryService.research()` / `.reindex()`, so every authorization decision is in the service layer |
+| The eight port names listed three times, in two different orders: `config.PORT_NAMES`, `registry.PORTS`, `runtime.COMPONENTS` | `everstate.ports.PORT_NAMES`, in the order configuration is displayed. `registry.PORTS` is now a name for the same tuple, `COMPONENTS` is gone, and a test pins the order and checks that every profile, the ephemeral table, `Settings`, `Runtime` and the registry cover exactly these ports |
 
 ### Simplifications
 - `create_app` now only composes the app (lifespan, error handlers, auth middleware, health, SPA).
@@ -135,6 +136,9 @@ All of these are intentional and small:
    - the Cloud Run service no longer receives `GOOGLE_CLOUD_REGION`, which nothing read.
 4. **Build contexts.** Docker and gcloud contexts no longer include `landing/`, `docs/` or benchmark results.
 5. **Text fix.** A scope holding one memory now says "1 memory".
+6. **Port order (cosmetic).** The order shown to users is unchanged: `Settings.describe()`, `/api/v2/describe`, the System page and health's `config` block. Two other places now follow the same canonical order:
+   - health's per-component keys, before: embedder, llm, store, …; now: store, index, cache, …; the dashboard shows these only in the raw JSON;
+   - the registry's "expected one of" error text.
 
 The sign-in endpoints return the same status codes and `{"detail": …}` bodies as before; the Firebase
 security tests (28) pass unchanged.
@@ -143,17 +147,18 @@ security tests (28) pass unchanged.
 
 | Check | Before | After |
 |---|---|---|
-| Full suite: in-process + Redis 8.2 + Spanner emulator | 210 passed, 5 skipped | **218 passed, 5 skipped** |
-| In-process only | 143 passed, 72 skipped | 149 passed, 74 skipped |
-| Core-only install (no Google SDK, ADK or MCP) | 133 passed, 76 skipped | 139 passed, 78 skipped |
-| Five independent regression tests (`test_everstate_review.py`) | 5 passed | 5 passed; file byte-identical to the reviewer's copy |
+| Full suite: in-process + Redis 8.2 + Spanner emulator | 210 passed, 5 skipped | **219 passed, 5 skipped** |
+| Redis-backed tests only / Spanner emulator tests only | 61 passed, 1 skipped / 6 passed | 63 passed, 1 skipped / 6 passed |
+| In-process only | 143 passed, 72 skipped | 150 passed, 74 skipped |
+| Core-only install (no Google SDK, ADK or MCP) | 133 passed, 76 skipped | 140 passed, 78 skipped |
+| Five independent regression tests (`test_everstate_review.py`) | 5 passed | 5 passed; byte-identical to the reviewer's copy (SHA-256 `b56be111…`), last changed only in `aafa861` |
 | Test functions removed | | none (inventory diff of `pytest --collect-only`) |
 | `ruff` (F, E9, B023, PLW2901) | 7 findings (5 B023, 1 F401, 1 PLW2901) | clean |
 | Dashboard `tsc` (now with unused-symbol checks) + `vite build` | pass | pass |
 | Landing `tsc` + `vite build` | pass | pass |
 | `terraform fmt -check` + `validate` (1.9) | pass | pass |
 | Docker image | builds; refuses ephemeral adapters on Cloud Run (exit 2) | same; serves `/api/health` and the dashboard |
-| Workflow smoke test over HTTP | | sign in → chat → consolidate → idempotent repeat → promote → recall → forget (receipt covers events, embedding cache, index, store) → API key |
+| Workflow smoke test over HTTP | | sign in → chat → consolidate → idempotent repeat (0 new proposals) → promote → recall → forget (receipt covers events, embedding cache, index, store) → API key; `/api/v2/describe` adapter order unchanged |
 | Headless-browser walkthrough of every page | | renders as before; only console error is the expected 401 on the login page |
 
 Skips (full run):
@@ -168,7 +173,7 @@ Benchmark (`python -m benchmarks.run`, hashing embedder, 1k memories, same lapto
 | | Recall@1 [95% CI] | Redis retrieve p50 / p95 | In-process retrieve p50 | Redis remember/s | 40 writers × 4 replicas |
 |---|---:|---:|---:|---:|---:|
 | Before | 0.15 [0.07, 0.29] | 3.7 / 5.1 ms | 61 ms | 686 | 1 ACTIVE of 40 |
-| After | 0.15 [0.07, 0.29] | 3.1 / 4.3 ms | 48 ms | 696 | 1 ACTIVE of 40 |
+| After (`500c854`) | 0.15 [0.07, 0.29] | 3.6 / 4.9 ms | 50 ms | 749 | 1 ACTIVE of 40 |
 
 Quality and correctness are identical; latency differences are within run-to-run noise on a shared machine.
 
