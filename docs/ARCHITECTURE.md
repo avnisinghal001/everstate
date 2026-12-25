@@ -1,114 +1,197 @@
 # Everstate architecture
 
-## 1. The laws
-
-These are invariants, not guidelines. Each one has a test in
-[`tests/everstate/test_laws.py`](../tests/everstate/test_laws.py) or
-[`test_architecture.py`](../tests/everstate/test_architecture.py) that runs against every
-available backend.
-
-| # | Law | Enforced by |
-|---|---|---|
-| L0 | **Dependency inversion.** Only `adapters/` may import an SDK or network client | AST scan of the package |
-| L1 | **Tenant isolation.** No read, write or delete crosses a tenant boundary | tenant-partitioned keys, rows and namespaces; `TenantViolation` on writes |
-| L2 | **No ungated writes.** Consolidation and research only *propose*; proposals are never recalled | `MemoryStatus.PROPOSED` is excluded from the index and from hydration |
-| L3 | **Supersede, never overwrite.** A new version links to the old one, which stays for audit | the `reconcile` stage |
-| L4 | **Deletion reaches every plane.** Store, vector index and recall cache | `forget()` returns a per-plane receipt |
-| L5 | **Scope precedence.** Guardrails: broad scope wins. Everything else: narrow scope wins. Losers are explained | the `arbitrate` stage |
-| L6 | **Grounded consolidation.** A candidate memory must quote evidence that appears verbatim in the source events | the `ground` stage |
-| L7 | **Working memory expires.** Session memory is never recalled after its TTL | `expires_at` filtered in store, index and serving tiers |
-| L8 | **Cache coherence.** Any write invalidates the tenant's cached recalls | per-tenant generation counter in the cache key |
-| L9 | **Learning is bounded and observable.** Feedback moves ranking only through the `utility` score term, reported per hit | Beta-posterior utility in `score` |
-| L10 | **Research proposes, never asserts.** External findings arrive as sourced proposals | `research()` writes `PROPOSED` with `source_url` |
-| — | **Determinism.** No salted hashing, pinned models, reproducible benchmarks | stable BLAKE2b hashing; model ids recorded in every result |
-| — | **Single source of truth.** The durable store is authoritative; Redis is a replica | `ReplicatedStore` writes durable-first, lists from the primary |
-
-## 2. Memory and session model
-
-```
-tenant (organisation)                              ← hard isolation boundary
- └─ scopes   org:<tenant> ▸ team:<id> ▸ agent:<id> ▸ user:<email> ▸ session:<id>
-      └─ memories  {key, kind, content, confidence, status, version, provenance, embedding, expires_at}
-```
-
-- **Kinds:** `fact`, `preference`, `guardrail` (must / must-not), `procedure`, `episode`.
-- **Status lifecycle:** `proposed → active → superseded`, or `proposed → rejected`. Only
-  `active` is ever recalled.
-- **Key** is the canonical slot (`favorite_language`). Arbitration and supersession group
-  on it.
-- **Sessions:** every conversation carries a `session_id`.
-  - Raw turns go to the **event log** through `observe()`.
-  - Explicit short-term notes go to `scope=session:<id>` with a TTL (default 24 h), which
-    each backend enforces natively: Redis `PEXPIREAT`, Spanner row deletion policy, and an
-    index-side filter.
-  - `recall(..., scopes=[…, session:<id>])` includes them automatically.
-- **Cross-session:** `end_session()` runs the consolidation pipeline over that session's
-  events and files **proposals** for the user's scope. Once promoted, they're recalled in
-  every future session.
-- **Identity binding** (`/api/v2`): tenant = the email domain of the authenticated
-  caller, actor = their email, user scope = `user:<email>`. The request body can never
-  choose them. Writes to shared scopes (org/team/agent) become proposals and need an admin
-  (`EVERSTATE_ADMINS`) to promote.
-
-## 3. The pipelines
+One package (`src/everstate`), one service, one memory engine. Every client goes through the
+same authorization layer and the same pipelines.
 
 ```mermaid
-flowchart LR
-  subgraph Write["remember()"]
-    N[normalize] --> E[embed] --> R[reconcile<br/>dedupe · supersede] --> P[persist] --> I[index] --> EV[emit event] --> INV[invalidate cache]
+flowchart TB
+  subgraph Clients
+    UI[Dashboard<br/>web/]
+    REST[REST clients]
+    MCP[MCP coding agents<br/>python -m everstate.mcp]
+    ADK[ADK agents<br/>everstate.integrations.adk]
   end
-  subgraph Read["recall()"]
-    Q[embed query] --> V[vector search<br/>k × 4 candidates] --> H[hydrate<br/>active · unexpired · in-scope] --> S[score] --> A[arbitrate scopes] --> K[top-k]
+  subgraph Service["everstate.api (FastAPI, stateless)"]
+    AUTH[authenticate<br/>Firebase cookie / ID token · OIDC · IAP · API key]
+    ROUTES["/api/v2 routes"]
   end
-  subgraph Learn["consolidate() / end_session()"]
-    L[load events] --> X[extract<br/>LLM + JSON schema] --> G[ground<br/>evidence must be verbatim] --> GT[gate<br/>confidence] --> D[dedupe] --> PR[propose]
-  end
-  PR -. promote() .-> Write
+  SVC[MemoryService<br/>identity-bound use cases]
+  POL[policy.authorize<br/>pure, table-tested]
+  ENG[Everstate engine<br/>remember · recall · consolidate · promote · forget]
+  PORTS{{"Ports: MemoryStore · VectorIndex · EventLog · Directory · Cache · Embedder · LLM · Researcher"}}
+  UI & REST --> AUTH --> ROUTES --> SVC
+  MCP -->|HTTP + API key| AUTH
+  ADK --> SVC
+  SVC --> POL
+  SVC --> ENG --> PORTS
+  PORTS --> L[(local: in-process)]
+  PORTS --> R[(redis: Redis 8 / Memorystore)]
+  PORTS --> G[(gcp: Spanner + Vertex AI, Redis cache)]
 ```
 
-**Scoring**
+## Layers
+
+| Layer | Module | Knows about | Never imports |
+|---|---|---|---|
+| Domain | `everstate.domain` | memories, scopes, events, the versioning rule, directory records | anything with I/O |
+| Ports | `everstate.ports` | the contracts adapters implement | SDKs |
+| Pipelines | `everstate.pipeline` | remember / recall / consolidate stages | SDKs, HTTP |
+| Engine | `everstate.engine` | tenant boundaries and the memory lifecycle | who the caller is |
+| Policy | `everstate.policy` | who may do what to which scope | I/O |
+| Service | `everstate.service` | the authenticated principal, directory facts, use cases | HTTP |
+| Driving adapters | `everstate.api`, `everstate.mcp`, `everstate.integrations`, `everstate.cli` | frameworks | adapters' internals |
+| Driven adapters | `everstate.adapters` | one backend each | the engine |
+
+`tests/everstate/test_architecture.py` enforces the dependency direction with an AST scan:
+only edge packages import SDKs or frameworks, and the core never imports a driving adapter.
+
+## Identity, tenancy and authorization
+
+- **Authentication** (`api/auth.py`) yields a verified email. Identity headers on their own are
+  never trusted. Blocking verification (certificate fetches, account lookups) runs in a worker thread.
+- **Tenant** (`policy.resolve_tenant`): a domain listed in `EVERSTATE_ORG_DOMAINS` forms a shared tenant.
+  Every other email is its own **personal tenant**. Consumer domains therefore never share data.
+- **Admins**: `EVERSTATE_ADMINS` administer their organisation; a personal tenant's owner administers it.
+- **Teams and agents** are records in the `Directory` port: team members and admins, and each agent's owner.
+- **Session ids** are namespaced on the server as `<email>/<client id>`. A caller cannot name
+  another user's session.
+- **`policy.authorize(principal, action, scope, facts)`** is the only decision point:
+
+| scope | read / feedback | write | review (approve / reject) | delete |
+|---|---|---|---|---|
+| `user:<self>` | yes | ACTIVE | yes | yes |
+| `session:<self>/…` | yes | ACTIVE, expires | yes | yes |
+| `team:<t>` | members (+ tenant admins) | members → PROPOSED | team admins, tenant admins | team admins, tenant admins |
+| `agent:<a>` | owner, tenant admins | owner → PROPOSED | owner, tenant admins | owner, tenant admins |
+| `org:<tenant>` | every member | PROPOSED | tenant admins | tenant admins |
+| anything else | no | no | no | no |
+
+Writes to shared scopes are quarantined for everyone, admins included, so a shared memory always
+has an attributable approval. Agent tools (MCP, ADK) write with `review=True`, so even
+personal memories they write wait for the person (OWASP ASI06, memory poisoning).
+
+## Write path: atomic supersession
 
 ```
-score = w_s · cos(q, m) + w_r · 2^(−age / half_life) + w_c · confidence + w_u · (E[utility] − ½)
-E[utility] = (1 + helpful) / (2 + helpful + unhelpful)        # Beta(1,1) prior: neutral = 0
-defaults: w_s 0.75 · w_r 0.15 · w_c 0.10 · w_u 0.20 · half_life 30 days · min cosine 0.10
+remember: normalize → embed → persist → index → invalidate → emit
 ```
 
-Every hit returns its components, and every recall returns per-stage timings
-(`trace.stages_ms`). Debugging relevance means reading numbers, not guessing.
+`persist` calls `MemoryStore.write_versioned(memory)` once per memory. Inside one atomic unit,
+the store reads the ACTIVE rows for `(tenant, scope, key)` and applies
+`domain/versioning.py:plan_versioned_write`:
 
-## 4. Reliability
+- identical content to the ACTIVE row → no-op (dedupe);
+- otherwise the ACTIVE row becomes SUPERSEDED and the new row is version n+1 with `supersedes`;
+- `expect=PROPOSED` (promotion) must still find a PROPOSED row, so double promotion raises `Conflict`.
 
-| Concern | Mechanism |
+| Backend | Atomic unit |
 |---|---|
-| Durability | The durable store is written before the Redis replica. A replica miss backfills from the primary. `reindex()` rebuilds a cold serving tier |
-| Idempotency | Identical writes return the existing memory. Promotion re-enters the write path with the same ids |
-| Cache correctness | O(1) invalidation by generation bump. Cached embeddings are keyed by model, dims, task and SHA-256 of the text |
-| Approximate search error | HNSW `EF` 200 measured at 98.5% top-5 agreement with exact search. Candidates are over-fetched 4× before re-scoring |
-| Cloud SDK blocking | Every sync SDK call runs in a worker thread (`run_sync`), so the event loop never stalls |
-| Failure clarity | Typed errors (`AdapterUnavailable`, `ConfigurationError`, `TenantViolation`, `DimensionMismatch`, `LLMError`) |
-| Offline operation | `EVERSTATE_OFFLINE=true` + profile `local` runs everything without credentials, including the full test suite |
+| in-process | one `asyncio.Lock` |
+| Redis | `WATCH` the per-(scope, key) active set and the rows read, then `MULTI/EXEC`, retrying on `WatchError` with jitter |
+| Spanner | one read-write transaction; reads lock the scanned key range, and the client retries `ABORTED` |
+| SQLite (example) | `BEGIN IMMEDIATE` transaction |
 
-## 5. Self-learning, governed
+Writes for different `(scope, key)` slots in one batch run concurrently, capped at 16. Writes to
+the same slot keep input order. Feedback and rejection use `MemoryStore.update_many`, an atomic
+read-modify-write, so concurrent votes are never lost.
 
-Learning happens at three levels, and the product is explicit about which one is in play:
+**Index consistency.** On Spanner the vector lives in the row and is committed in the same
+transaction. Elsewhere the index is updated after the store commits, with retries. If it still
+fails, the failure is recorded as an `index.repair_needed` event, and `reindex` (CLI or admin
+endpoint) rebuilds the index from the store. Recall re-checks every hit against the store, so
+a stale index can hide a memory but can never return a superseded, deleted, expired or
+out-of-scope one.
 
-| Level | What changes | Today |
-|---|---|---|
-| L1 external memory | rows: facts, preferences, rules | **yes:** consolidation → proposals → promotion; supersession; decay through recency |
-| L2 agent-level | ranking weights, utility from feedback, pipelines | **yes:** utility posterior per memory; pluggable stages (MMR, rerankers) |
-| L3 parametric | model weights / adapters | **no:** deliberately deferred until L1/L2 headroom is measured (see [research](research/continual-learning.md)) |
+**Cache coherence.** Each write replaces the tenant's random *generation token*, which is part
+of every recall-cache key. Invalidation therefore costs O(1), and a lost or evicted token can
+never resurrect old entries. The cache is wrapped in `SafeCache`: if Redis fails, reads become
+misses and writes become no-ops. If the bump itself fails, entries can be stale for at most the
+cache TTL (60 s).
 
-## 6. Known gaps (honest list)
+## Read path
 
-- The legacy console API (≈120 routes in `src/ui_service/server.py`) still runs on the
-  old `spanner_client` with hashed embeddings. `/api/v2` is the new engine; migration
-  happens route by route.
-- RBAC beyond "admin can promote shared scopes" is not enforced yet.
-- No PII scrubbing stage yet. The pipeline has a natural slot (`normalize`).
-- Consolidation's grounding is lexical (verbatim evidence). Entailment checking is next.
-- Live GCP paths (Spanner ANN, Vertex embeddings, BigQuery, Vector Search, Firestore)
-  are verified with contract tests and fakes, not yet against a live project. Set
-  `RUN_GCP_LIVE_TESTS=1` with credentials to run them.
-- Benchmarks are a 1k–10k synthetic workload on one laptop. Public long-memory
-  benchmarks (LongMemEval, MemoryAgentBench) are the next step.
+```
+recall: embed_query → vector_search (k × 4) → hydrate (store re-check) → score → arbitrate → top_k
+score = 0.75·similarity + 0.15·2^(−age/30d) + 0.10·confidence + 0.20·(E[utility] − ½)
+```
+
+`E[utility]` is the Beta-posterior mean of helpful / unhelpful feedback, so it starts neutral.
+Arbitration groups candidates by key:
+- guardrails let the broadest scope win (ORG > TEAM > AGENT > USER > SESSION);
+- everything else lets the narrowest scope win.
+
+Losers come back as `suppressed`, with the reason.
+
+On Spanner, `exact` mode runs `COSINE_DISTANCE` through the covering
+`EverstateMemoriesByScope(TenantId, ScopeKey, Status) STORING (Kind, Embedding, …)` index.
+Recall is always restricted to the caller's scopes (user, org, own teams and agents, session),
+so the scan covers hundreds to low thousands of rows. ANN (`APPROX_COSINE_DISTANCE`, Enterprise
+edition) is opt-in once a scope set grows past roughly 50k vectors.
+
+## Consolidation
+
+```
+consolidate: load_events → extract (LLM, JSON schema) → ground → gate → dedupe → propose
+```
+
+- **Only the caller's own observations** in the requested sessions are read, filtered by actor and session.
+- **Incremental and idempotent.** Each `(actor, session)` has a high-water mark, stored as the last
+  `consolidation` event. A run reads only later events, with a 1 ms tie window and an id set.
+  - Retrying after success: no LLM call, no new proposals.
+  - Retrying after an LLM failure: the same events are reprocessed.
+- **Grounding.** The evidence quote must appear in **user-authored** events. Assistant turns are
+  context, never evidence. Each proposal's provenance lists the specific events that contain its
+  quote.
+- The **gate** rejects candidates below the confidence threshold, and **dedupe** rejects anything
+  already ACTIVE or PROPOSED in the target scope. Every rejection carries a reason.
+- Model calls go through `ResilientLLM`: a timeout, plus jittered retries on transient errors only.
+
+## Deletion and retention
+
+`forget(ids)` deletes the memory and every older version it supersedes. It also deletes the
+source events its provenance names and its cached embedding vectors, and bumps the generation.
+It writes a `forget` event that holds only ids and key hashes, never content. The receipt
+reports counts per plane:
+`store`, `index`, `versions`, `events`, `embedding_cache`, `recall_cache`.
+
+`forget_session` removes a session's turns and working memory.
+
+Retention:
+- Observations expire after `EVERSTATE_RETENTION_OBSERVATION_DAYS` (default 30). Spanner and
+  in-process enforce this by row TTL / filter; Redis filters at read and trims by stream length.
+- Session-scope memories expire after 24 h.
+
+## Profiles
+
+| Profile | store / index / events / directory | cache | embedder / llm | Durable |
+|---|---|---|---|---|
+| `local` | in-process | in-process | hashing / offline rules | no |
+| `redis` | Redis 8 (Query Engine or Vector Sets, Streams, hashes) | Redis | any | as configured in Redis |
+| `gcp` | Spanner (exact KNN in-row, events, directory) | Redis or `none` | Vertex AI / Gemini | yes |
+
+`Settings.check_deployable()` refuses to start on Cloud Run (`K_SERVICE` set) with any in-process
+or stand-in adapter unless `EVERSTATE_ALLOW_EPHEMERAL=true`. This prevents production silently
+running the in-memory profile, which is what happened before (audit OPS-01).
+
+## Scaling and limits
+
+These are measured or derived numbers, not promises. See `benchmarks/results/latest.md` and `docs/PROGRESS.md`.
+
+- **Stateless service.** All state is in Spanner (plus the optional Redis cache), so Cloud Run can run N instances.
+  - The in-process cache is refused on Cloud Run, because per-instance caches cannot be invalidated across instances.
+  - Local developer login sessions live in process memory, so they work only off Cloud Run, by design.
+- **Contended writes.** Redis `WATCH` retries degrade under heavy contention on one key: 40
+  concurrent writers of one key reached roughly 30–60 writes/s in the benchmark, with
+  correctness kept. Contention on a single key is rare in normal use.
+- **Spanner exact KNN** reads every row in the caller's scopes. Switch to ANN when one scope set
+  exceeds about 50k vectors or p95 KNN exceeds 50 ms.
+- **The Redis event log** scans a tenant's stream for filtered reads, which suits the `redis`
+  profile's scale. The Spanner event log is indexed by `(TenantId, Actor, SessionId, Ts)`.
+
+## What was removed, and why
+
+The original system kept two generations of memory infrastructure: a 3,900-line Spanner client
+with `hash()`-based embeddings, BigQuery telemetry, Dream Harvest, and simulated Studio features.
+They were removed in favour of this engine; see `docs/audit/` (historical) and `docs/PROGRESS.md`.
+The legacy Spanner tables and BigQuery datasets remain in Terraform, untouched, so that no
+`terraform apply` deletes existing data.

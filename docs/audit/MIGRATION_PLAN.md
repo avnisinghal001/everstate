@@ -48,7 +48,7 @@ deletion and idempotency. Those are properties of the system, not of the migrati
 | D17 | Google Cloud SDKs, ADK and MCP become optional extras (`everstate[gcp]`, `[adk]`, `[mcp]`). The core installs only FastAPI, Redis, httpx and pydantic. | Offline development needs no cloud SDK. |
 | D18 | On Cloud Run, the service refuses to start with an in-process adapter unless `EVERSTATE_ALLOW_EPHEMERAL=true`. The deploy script sets `EVERSTATE_PROFILE`. | Fixes OPS-01 (production silently ran the in-memory profile). |
 | D19 | Terraform: new engine tables are **appended** to the Spanner DDL. No existing DDL statement, table or dataset is removed, because removing a DDL statement makes Terraform replace the database (data loss). | "Do not delete existing cloud data." |
-| D20 | The Firestore adapters are removed: they cannot be verified against the new transactional contract without an emulator. Index-only adapters (Qdrant, Pinecone, Vertex Vector Search) stay because the index port is unchanged and their contract tests run against fakes. | Every shipped adapter must pass the contract kit. |
+| D20 | The Firestore adapters are removed: they cannot be verified against the new transactional contract without an emulator. Qdrant and Pinecone stay because the index port is unchanged and their contract tests run against fakes. *(Amended during implementation: Vertex AI Vector Search was removed as well, because it had no tests at all and pulled in `google-cloud-aiplatform`.)* | Every shipped adapter must pass the contract kit. |
 
 ---
 

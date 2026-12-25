@@ -6,10 +6,9 @@ merged change is to keep it focused and tested.
 ## Set up
 
 ```bash
-make install                 # uv sync + web + landing dependencies
-cp .env.example .env         # offline mode, no credentials needed
-make test-core               # engine laws and adapter contracts
-make test                    # builds the console, then the full suite (Redis / Ollama / cloud tests skip themselves)
+make install                 # uv sync --extra dev + web + landing dependencies
+make test                    # in-process suite; Redis / Spanner emulator / Ollama tests skip themselves
+make emulators test-all      # the same suite against Redis 8 and the Cloud Spanner emulator (Docker)
 ```
 
 Optional, for semantic retrieval and benchmarks: `make simulator-native` or `make simulator`.
@@ -19,12 +18,15 @@ Optional, for semantic retrieval and benchmarks: `make simulator-native` or `mak
 1. **Respect the laws.** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) lists the invariants
    (dependency inversion, tenant isolation, no ungated writes, supersede-never-overwrite, ...).
    Each has a test; a change that weakens one needs a strong argument.
-2. **SDKs live in `adapters/` only.** The core imports no database or cloud client.
-3. **New adapter?** Implement the port, then run the public contract kit
+2. **SDKs live at the edges only** (`adapters/`, `api/`, `mcp/`, `integrations/`). The core
+   imports no database, cloud client or web framework, and never imports a driving adapter.
+3. **Untrusted callers go through `MemoryService`.** New endpoints or tools must not call the
+   engine directly; authorization belongs in `policy.authorize`, tested as a table.
+4. **New adapter?** Implement the port, then run the public contract kit
    (`everstate.testing`). See [docs/ADAPTERS.md](docs/ADAPTERS.md).
-4. **Numbers need receipts.** Any performance or quality claim must come from
+5. **Numbers need receipts.** Any performance or quality claim must come from
    `python -m benchmarks.run`, with model ids pinned in the results file.
-5. **Console changes:** `cd web && npm run typecheck && npm run build`.
+6. **Dashboard changes:** `cd web && npm run typecheck && npm run build`.
 
 ## Pull requests
 

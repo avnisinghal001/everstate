@@ -1,3 +1,7 @@
+> **Historical (Phase 1 audit, before unification).** This describes the repository as it was at
+> commit `c813f33`. The legacy system it audits has since been removed; see `docs/ARCHITECTURE.md`
+> for the current design and `docs/PROGRESS.md` for what changed and how each finding was resolved.
+
 # Everstate: Technical Audit
 
 > Phase 1, read-only. No application code was changed.

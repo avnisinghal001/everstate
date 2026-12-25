@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.0.0 (unreleased, branch `unify/single-engine`)
+
+One engine, one service. Breaking changes throughout (there were no production users).
+
+- **Single implementation.** The legacy console API, its 3,900-line Spanner client, BigQuery
+  telemetry, Dream Harvest and the two agent services are gone. Everything (dashboard, REST,
+  MCP, ADK, CLI) goes through `everstate.service.MemoryService` and the engine.
+- **Correctness.** Atomic supersession (`write_versioned`) on every store; once-only promotion;
+  lost-update-free feedback; incremental, idempotent consolidation; cascading `forget`
+  (versions, source events, cached vectors) with content-free tombstones; stale-index safety
+  and `reindex`; random cache generation tokens; fail-open cache; LLM/embedder timeouts and retries.
+- **Security.** One pure `policy.authorize`; personal tenants for non-organisation domains;
+  team/agent ownership in a `Directory` port; server-namespaced sessions; consolidation reads
+  only the caller's events; hashed personal API keys; agent tools only propose.
+- **Operations.** Refuses to start on Cloud Run with in-memory adapters; Spanner is the single
+  system of record in the `gcp` profile (exact KNN, no Enterprise edition needed); stateless
+  multi-instance Cloud Run; GCP/ADK/MCP are optional extras.
+- **Removed (simulated or unverifiable):** AlphaEvolve presets, RBAC simulator, PII toggle,
+  synthetic eval scorecards, in-process job runner, Firestore and Vertex Vector Search adapters,
+  default model ids that could not be verified.
+- **Tests:** contract kit extended with concurrency checks; suites run against Redis 8 and the
+  Cloud Spanner emulator in CI.
+
+
 ## 1.0.0
 
 First public release.

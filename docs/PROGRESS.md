@@ -3,14 +3,27 @@
 Branch: `unify/single-engine` (local repository; `main` holds the untouched baseline snapshot).
 Plan: `docs/audit/MIGRATION_PLAN.md` (revision 2).
 
-| Phase | Status |
+| Phase | Status | Commits |
+|---|---|---|
+| 0. Revised migration plan | done | `5558f43` |
+| 1. Core correctness and security | done | `7336f9c`, `f80337e` |
+| 2. Unified integrations | done | `a711238`, `6c974be` |
+| 3. Legacy removal and cleanup | done | `fd2de9e` |
+| 4. Testing, benchmarking and validation | done (with the gaps listed below) | `22ce78f` |
+| 5. Documentation | done | final commit |
+
+Final verification, 25 Dec 2026:
+
+| Check | Result |
 |---|---|
-| 0. Revised migration plan | done |
-| 1. Core correctness and security | in progress |
-| 2. Unified integrations | pending |
-| 3. Legacy removal and cleanup | pending |
-| 4. Testing, benchmarking and validation | pending |
-| 5. Documentation | pending |
+| `pytest` in-process + Redis 8.2 + Cloud Spanner emulator | **152 passed, 4 skipped** (Ollama ×2 because the container was stopped after the run; live Qdrant; live Pinecone) |
+| `pytest` in-process only (no external services) | 111 passed, 45 skipped |
+| `pytest` with a core-only install (no Google SDK, ADK or MCP) | 101 passed, 49 skipped |
+| Semantic paraphrase tests against EmbeddingGemma (Ollama in Docker) | 2 passed (in an earlier run the same day) |
+| Dashboard `tsc` + `vite build`; landing build | pass |
+| Headless Chrome walkthrough of every dashboard page | renders; the only console error is the expected 401 on the login page |
+| Docker image | builds; serves `/api/health` and the dashboard; exits with code 2 on Cloud Run with the local profile |
+| `terraform fmt -check`, `terraform validate` (1.9, providers initialised) | pass |
 
 ## Log
 
@@ -44,3 +57,105 @@ Bugs found by running against real backends (not visible with fakes):
 Verification (2026-12-25):
 - `pytest tests/everstate` in-process only: 67 passed, 44 skipped (Redis/emulator/Ollama/vector DB tests skip).
 - With Redis 8.2 (Docker, db 0) and the Cloud Spanner emulator: **107 passed, 4 skipped** (Ollama ×2, Qdrant, Pinecone live).
+
+### Phase 2: unified integrations — done
+
+- `everstate/api`: one FastAPI app.
+  - Authentication: Firebase session cookie, Firebase ID token, Google OIDC, IAP, hashed personal API keys,
+    and the local developer login (refused on Cloud Run).
+  - `/api/v2` covers every memory operation over `MemoryService`, plus SPA hosting with path-traversal protection.
+  - Blocking token verification runs in a thread pool.
+  - The Firebase security tests (28) were ported unchanged in intent and pass against the new app.
+- `everstate/mcp`: an MCP stdio server that is a thin `/api/v2` client authenticated with an API key.
+  - Memories it writes are proposals, and there is no promote tool.
+  - Tested end to end over ASGI.
+- `everstate/integrations/adk.py`: principal-bound tools (`recall_memory`, `save_memory` → proposal),
+  an agent factory, and an ADK `BaseMemoryService` that rejects a different `user_id`.
+- `everstate/cli.py`: `serve` (refuses ephemeral adapters before binding), `ddl`, `health`, `reindex`.
+- The dashboard was rebuilt on `/api/v2`, keeping the design system, shell, command palette and the
+  capture → activity → consolidate → review → recall flow.
+  - Identity now comes from `/api/v2/me`: the old "workspace scope" dialog that let the browser choose any `user_id` is gone.
+  - New panels: Review queue, Teams & agents, API keys & MCP, System.
+  - Removed (simulated): Optimize/AlphaEvolve, Jobs, Categories, Ingest, Extractors, Backend write-back, Security/RBAC simulator.
+
+Bugs found while exercising the real app:
+- relative timestamps printed raw epoch numbers;
+- the review count went stale after consolidation;
+- `uvicorn` swallowed the startup refusal, because the lazily built app fails inside the
+  lifespan, so the server still started. Fixed by validating in `serve` before binding and
+  setting `lifespan="on"`.
+
+### Phase 3: legacy removal and cleanup — done
+
+- Deleted (about 25k lines of Python plus tests):
+  - `src/ui_service` (124 legacy routes), `src/common` (Spanner client, BigQuery telemetry, offline stand-ins, crawler);
+  - `src/pipeline` (Dream Harvest), `src/studio` (AlphaEvolve, eval engine, job runner), `src/evaluation`;
+  - the two agent services, the legacy MCP server, six scripts, and the legacy SQL and tests.
+- `pyproject.toml`: the core install is FastAPI, Redis, httpx, pydantic and cryptography. `gcp`, `adk` and
+  `mcp` are optional extras. `uv.lock` was relocked and `requirements.txt` regenerated. Removed from runtime:
+  `google-cloud-bigquery`, `google-cloud-aiplatform`, the direct OpenTelemetry dependencies, `python-dotenv`, `pytest-mock`.
+- Model ids `gemini-3.8-flash`, `gemini-4-argon` and `gpt-6-luna` were defaults nobody could verify. They were
+  removed, and `EVERSTATE_LLM_MODEL` is now required for the `gemini` and `openai_compatible` adapters.
+- Terraform:
+  - kept: the Spanner instance, the database and its legacy DDL, the BigQuery datasets and the legacy service account
+    (none of them deleted, so no apply destroys data);
+  - appended: the 8 engine DDL statements with `IF NOT EXISTS`;
+  - removed: the two stateless agent services, their service accounts and IAM grants;
+  - changed: the console service gets `EVERSTATE_PROFILE=gcp`, Terraform-owned env, no session affinity,
+    `max_instances` as a variable, and `EVERSTATE_CACHE=none` unless `redis_url` is set (Memorystore is not provisioned).
+- CI: the Python suite runs with Redis 8.2 and Spanner emulator service containers, plus a core-only install job.
+
+### Phase 4: testing, benchmarking and validation — done
+
+- New suites:
+  - `test_policy.py`: the full scope × action × role matrix;
+  - `test_service.py`: isolation, governance, concurrency, deletion, idempotency, API keys, chat, batch ordering;
+  - `test_resilience.py`: dead cache, lost generation key, failed/stale index, retries, LLM outage, chunked embedding timeouts;
+  - `test_api.py`: every route end to end;
+  - `test_integrations.py`: MCP and ADK;
+  - `test_spanner_emulator.py`: the contract kit and engine flows on Spanner.
+- Benchmarks (`benchmarks/results/latest.md`) now report 95% Wilson intervals, end-to-end latency and a
+  multi-replica concurrency check. Results:
+  - 40 concurrent writes of one key through 4 engine replicas on one Redis leave **exactly 1 ACTIVE version**;
+  - Redis retrieve p50 6.8 ms at 1k memories and 10.4 ms at 10k (hashing embedder; the laptop was shared with about a dozen unrelated containers).
+- Performance problems the benchmark exposed, and their fixes:
+  - Redis versioned writes read every stored version of a key. They now WATCH a per-(scope, key) active set.
+  - Batches were written serially. Independent keys now run concurrently, bounded to 16. Unbounded parallelism
+    briefly exhausted the Redis connection pool.
+  - The embedder timeout applied to whole batches. It now applies per chunk.
+- Claims corrected in the README and on the landing site:
+  - "1.3 ms recall", "0.70 Recall@1", "0/3 fabricated" and "98.5% HNSW agreement" are replaced by measured
+    numbers with intervals and caveats;
+  - the EmbeddingGemma number is labelled as an old, un-re-measured run.
+
+### Phase 5: documentation — done
+
+- Rewritten: `README.md`, `docs/ARCHITECTURE.md`, `docs/ADAPTERS.md`, `CHANGELOG.md`,
+  `CONTRIBUTING.md`, `SECURITY.md`, `.env.example`.
+- Marked historical: the four audit documents and `docs/research/notes/codebase_audit.md`.
+- Dashboard screenshots regenerated from the headless run.
+
+## Not verified (be explicit about these before relying on them)
+
+| Area | Status | How to verify |
+|---|---|---|
+| Spanner in a real project | Only the emulator was used. It checks schema, SQL and transaction semantics, but not contention, latency, row-deletion-policy timing or ANN (`APPROX_COSINE_DISTANCE`, Enterprise only) | Apply Terraform to a test project; run `test_spanner_emulator.py` with real credentials and a scratch database |
+| Vertex AI embeddings and Gemini | Tested against fake SDK objects only | Set `EVERSTATE_PROFILE=gcp` and `EVERSTATE_LLM_MODEL`; run consolidation on a real session |
+| Firebase Google sign-in | Token and cookie verification is unit-tested with generated keys; no real Firebase project was used | Configure `FIREBASE_*` and sign in |
+| Cloud Run with several instances | Statelessness is argued from the design (no in-process state on the `gcp` profile) and the 4-replica Redis concurrency check, not observed on Cloud Run | Deploy with `max_instances>1` and run the concurrency benchmark against it |
+| Semantic recall on the unified engine | Not re-measured (Ollama in Docker was too slow) | `make simulator-native && make bench-full` |
+| Qdrant, Pinecone | Fakes only | Set `EVERSTATE_TEST_QDRANT_URL` / Pinecone credentials |
+| Legacy data | Not migrated, by decision (zero users; the legacy embeddings were unusable). The tables remain in Spanner/BigQuery | Drop them deliberately when no longer needed |
+
+## Known limitations and remaining work
+
+- **Contended writes on Redis.** `WATCH` retries reach about 30–60 writes/s for 40 concurrent writers of one
+  key; correctness holds. After 50 lost races the write raises `Conflict` (HTTP 409) and the client should retry.
+- **Partial batch failure.** When one slot fails, the memories that already committed are not indexed in that
+  call. They stay correct, and `reindex` repairs the index, but no `index.repair_needed` event is recorded for them.
+- **Redis event log reads** scan the tenant's stream: fine at the `redis` profile's scale, not for very large tenants.
+- **Consolidation is synchronous** in the request. Move it to a queue if p95 end-session exceeds about 15 s.
+- **Deleting a team** removes the team record, not the team's memories (tenant admins can still review or delete them).
+- **The dashboard has no automated UI tests.** It was verified by type-check, build and a scripted headless walkthrough.
+- **The recall cache can be stale for up to 60 s** if the generation bump fails while Redis is unhealthy.
+- **Local developer login sessions** live in process memory and are lost on restart (development only).

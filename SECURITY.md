@@ -9,11 +9,13 @@ within a few days.
 
 ## Scope notes
 
-- Tenant and user identity must always come from the authenticated session, never from
-  request bodies. Reports that bypass this are in scope and high priority.
-- Deletion (`forget`) must reach the store, the vector index and the recall cache.
-- Local mode (`EVERSTATE_OFFLINE=true`, "Continue as local developer") is for development.
-  Do not expose it to a network.
+- Tenant and user identity must always come from authentication, never from request bodies.
+  Every operation is authorized by `everstate.policy.authorize`; bypasses are in scope and high priority.
+- Deletion (`forget`) must reach the store, older versions, source events, the vector index and caches.
+- Agents (MCP, ADK) can only *propose* memory; a path that lets an agent write recallable memory
+  without approval is in scope.
+- The `local` profile and "Continue as local developer" are for development only. Both are refused
+  on Cloud Run; do not expose a local instance to a network.
 
 ## Secrets
 
