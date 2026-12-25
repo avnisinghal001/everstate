@@ -1,4 +1,4 @@
-"""Firebase session cookies for the UI service (Google sign-in only).
+"""Firebase session cookies for the Everstate console (Google sign-in only).
 
 Login: the browser signs in with Google through the Firebase JS SDK and POSTs the ID token to
 ``/api/auth/session``. The server verifies it (RS256 against Google's securetoken certificates,
@@ -12,8 +12,10 @@ Every request: the cookie is verified against Google's session-cookie certificat
 provider are re-checked, and ``accounts:lookup`` confirms the account is not disabled or revoked
 (cached ~5 minutes). Anything unexpected fails closed.
 
-Off Cloud Run (``K_SERVICE`` unset) a local developer login is available for tests and local runs;
-it is impossible on Cloud Run.
+Off Cloud Run (``K_SERVICE`` unset) a local developer login is available for tests and local runs
+(disable it with ``EVERSTATE_DEV_LOGIN=false``); it is impossible on Cloud Run.
+
+All functions here are synchronous (network I/O through httpx); the API calls them in a thread.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-logger = logging.getLogger("adk.firebase_session")
+logger = logging.getLogger("everstate.api.firebase")
 
 SESSION_COOKIE_NAME = "session"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 5  # 5 days
@@ -87,10 +89,10 @@ def is_running_on_cloud_run() -> bool:
 
 
 def is_local_dev_auth_allowed() -> bool:
-    """Local developer login / auth bypass. Never available on Cloud Run."""
+    """Local developer login. Never available on Cloud Run."""
     if is_running_on_cloud_run():
         return False
-    return os.environ.get("AUTH_DEV_BYPASS", "true").strip().lower() in ("1", "true", "yes")
+    return os.environ.get("EVERSTATE_DEV_LOGIN", "true").strip().lower() in ("1", "true", "yes")
 
 
 def get_firebase_project_id() -> str:

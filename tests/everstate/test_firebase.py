@@ -17,8 +17,10 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 
-from src.common import firebase_session as fs
-from src.common.auth import is_email_authorized
+from everstate import Settings
+from everstate.api import create_app
+from everstate.api import firebase as fs
+from everstate.api.auth import AuthConfig, is_email_authorized
 
 PROJECT = "test-firebase-project"
 
@@ -240,7 +242,7 @@ def test_google_oidc_token_requires_service_audience(signer):
 
 
 def test_local_dev_login_impossible_on_cloud_run(monkeypatch):
-    monkeypatch.setenv("AUTH_DEV_BYPASS", "true")
+    monkeypatch.setenv("EVERSTATE_DEV_LOGIN", "true")
     monkeypatch.setenv("K_SERVICE", "everstate-console")
     assert fs.is_local_dev_auth_allowed() is False
     with pytest.raises(fs.FirebaseAuthError):
@@ -270,9 +272,7 @@ def test_empty_allowlist_fails_closed():
 
 @pytest.fixture()
 def enforced_client(signer, monkeypatch):
-    """App client with Cloud Run semantics: no dev bypass, injected Google certificates."""
-    from src.ui_service.server import api
-
+    """App client with Cloud Run semantics: no dev login, injected Google certificates."""
     monkeypatch.setenv("K_SERVICE", "everstate-console")
     real_verify = fs.verify_firebase_session_cookie
 
@@ -282,14 +282,14 @@ def enforced_client(signer, monkeypatch):
         return real_verify(cookie, **kwargs)
 
     monkeypatch.setattr(fs, "verify_firebase_session_cookie", verify_with_test_keys)
-    import src.ui_service.server as server
-
-    monkeypatch.setattr(server.config, "allowed_email_domains", "example.com")
-    return TestClient(api, base_url="https://testserver")
+    app = create_app(settings=Settings(profile="local", allow_ephemeral=True),
+                     auth=AuthConfig(allowed_emails="example.com"))
+    return TestClient(app, base_url="https://testserver")
 
 
 # Unknown API path: 401 when unauthenticated, 404 once auth passes (no backend calls).
 PROTECTED = "/api/__auth_probe__"
+ME = "/api/v2/me"
 
 
 def test_middleware_accepts_valid_session_cookie(enforced_client, signer):
@@ -298,6 +298,8 @@ def test_middleware_accepts_valid_session_cookie(enforced_client, signer):
     assert res.status_code == 200
     assert res.json()["isLocalDev"] is False
     assert enforced_client.get(PROTECTED, cookies={"session": token}).status_code == 404
+    me = enforced_client.get(ME, cookies={"session": token})
+    assert me.status_code == 200 and me.json()["via"] == "session"
 
 
 def test_middleware_rejects_forged_cookie(enforced_client, signer):
@@ -331,22 +333,20 @@ def test_middleware_rejects_old_dev_cookie_and_dev_token_on_cloud_run(enforced_c
 
 
 def test_static_suffix_does_not_bypass_api_auth(enforced_client):
-    assert enforced_client.get("/api/logs/anything.js").status_code == 401
+    assert enforced_client.get("/api/v2/sessions/anything.js/events").status_code == 401
 
 
 def test_login_exchange_sets_hardened_cookie(enforced_client, signer, monkeypatch):
-    import src.ui_service.server as server
-
     id_token = _sign(signer["key"], _id_token_claims(), signer["kid"])
     real_verify_id = fs.verify_firebase_id_token
     monkeypatch.setattr(
-        server,
+        fs,
         "verify_firebase_id_token",
         lambda tok, **kw: real_verify_id(tok, get_cert=signer["certs"].get, **kw),
     )
     minted = _sign(signer["key"], _session_claims(), signer["kid"])
     calls = []
-    monkeypatch.setattr(server, "create_firebase_session_cookie", lambda tok, ttl: calls.append((tok, ttl)) or minted)
+    monkeypatch.setattr(fs, "create_firebase_session_cookie", lambda tok, ttl: calls.append((tok, ttl)) or minted)
 
     res = enforced_client.post("/api/auth/session", json={"idToken": id_token})
     assert res.status_code == 200, res.text

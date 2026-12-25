@@ -15,7 +15,10 @@ from everstate.domain import AdapterUnavailable, ConfigurationError
 from everstate.registry import BuildContext, Registry, registry
 
 PKG = pathlib.Path(__file__).resolve().parents[2] / "src" / "everstate"
-FORBIDDEN = ("google", "redis", "httpx", "fastapi", "firebase", "openai")
+FORBIDDEN = ("google", "redis", "httpx", "fastapi", "starlette", "firebase", "openai", "mcp", "uvicorn")
+# Driven adapters (adapters/) and driving adapters (api/, mcp/, integrations/) are the only places
+# allowed to touch SDKs and frameworks; the core never imports them.
+EDGES = ("adapters", "api", "mcp", "integrations")
 
 
 def _imports(path: pathlib.Path) -> set[str]:
@@ -29,15 +32,39 @@ def _imports(path: pathlib.Path) -> set[str]:
     return names
 
 
+def _full_imports(path: pathlib.Path) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            names |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module)
+    return names
+
+
 def test_core_depends_only_on_ports():
-    """Dependency inversion: nothing outside adapters/ imports an SDK or network client."""
+    """Dependency inversion: only edge packages import an SDK, framework or network client."""
     offenders = {}
     for path in PKG.rglob("*.py"):
-        if "adapters" in path.relative_to(PKG).parts:
+        rel = path.relative_to(PKG)
+        if rel.parts[0] in EDGES or rel.name == "cli.py":
             continue
         bad = _imports(path) & set(FORBIDDEN)
         if bad:
-            offenders[str(path.relative_to(PKG))] = sorted(bad)
+            offenders[str(rel)] = sorted(bad)
+    assert offenders == {}
+
+
+def test_core_never_imports_driving_adapters():
+    """Dependency direction: api/mcp/integrations depend on the core, never the reverse."""
+    offenders = {}
+    for path in PKG.rglob("*.py"):
+        rel = path.relative_to(PKG)
+        if rel.parts[0] in EDGES or rel.name in ("cli.py", "__main__.py"):
+            continue
+        bad = {m for m in _full_imports(path) if m.split(".")[:2] in (["everstate", e] for e in EDGES[1:])}
+        if bad:
+            offenders[str(rel)] = sorted(bad)
     assert offenders == {}
 
 
@@ -102,3 +129,14 @@ def test_every_registered_adapter_resolves_or_reports_missing_dependency():
                     Registry._resolve(target)
                 except AdapterUnavailable:
                     pass   # optional extra not installed: acceptable, must be explicit
+
+
+def test_cli_prints_ddl_and_health(capsys, monkeypatch):
+    from everstate.cli import main
+
+    monkeypatch.setenv("EVERSTATE_PROFILE", "local")
+    assert main(["ddl"]) == 0
+    out = capsys.readouterr().out
+    assert "CREATE TABLE EverstateMemories" in out and "CREATE TABLE EverstateEvents" in out
+    assert "CREATE VECTOR INDEX" not in out
+    assert main(["health"]) == 0 and '"ok": true' in capsys.readouterr().out

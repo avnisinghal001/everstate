@@ -134,8 +134,13 @@ class MemoryService:
     # ------------------------------------------------------------------ memories
     async def remember(self, *, scope: Scope, key: str, content: str, kind: MemoryKind = MemoryKind.FACT,
                        confidence: float = 1.0, session: str | None = None,
-                       metadata: Mapping[str, Any] | None = None, source: str = "api") -> tuple[Memory, Decision]:
+                       metadata: Mapping[str, Any] | None = None, source: str = "api",
+                       review: bool = False) -> tuple[Memory, Decision]:
+        """Write a memory. `review=True` quarantines it as PROPOSED even where the caller could write
+        ACTIVE (used for agent tools, which may be steered by untrusted content)."""
         decision = await self.check(Action.WRITE, scope)
+        if review and decision.status is MemoryStatus.ACTIVE:
+            decision = Decision(True, "quarantined for review by request", MemoryStatus.PROPOSED)
         memory = await self.es.remember(
             self.tenant, self.email, scope=scope, key=key, content=content, kind=kind, confidence=confidence,
             session_id=self.principal.session_key(session) if session else None, metadata=metadata,
@@ -159,9 +164,10 @@ class MemoryService:
         return await self.es.rt.store.find(self.tenant, scopes=list(scopes), statuses=statuses, kinds=kinds, limit=limit)
 
     async def history(self, memory_id: str) -> list[Memory]:
-        """All stored versions of a memory's (scope, key), newest first."""
+        """All stored versions of a memory's (scope, key), highest version first."""
         (row,) = await self._rows_checked([memory_id], Action.READ)
-        return await self.es.rt.store.find(self.tenant, scopes=[row.scope], key=row.key, statuses=None, limit=200)
+        rows = await self.es.rt.store.find(self.tenant, scopes=[row.scope], key=row.key, statuses=None, limit=200)
+        return sorted(rows, key=lambda m: (m.version, m.created_at), reverse=True)
 
     async def feedback(self, ids: Sequence[str], *, helpful: bool) -> list[Memory]:
         await self._rows_checked(ids, Action.FEEDBACK)
