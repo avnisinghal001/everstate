@@ -124,3 +124,42 @@ async def test_spanner_consolidation_lease_and_equal_timestamp_cursor(database_i
     finally:
         await first.aclose()
         await second.aclose()
+
+
+async def test_spanner_retired_ids_pending_counts_and_honest_receipts(es):
+    """Phase 7 review fixes on Spanner: tombstoned team ids, checkpoint-based pending counts,
+    and receipts that report a failed recall-cache invalidation."""
+    from unittest.mock import patch
+
+    from everstate.domain import Conflict, Forbidden
+
+    org = f"acme{uuid.uuid4().hex[:6]}.com"
+    cfg = ServiceConfig(org_domains=frozenset({org}))
+    ada = MemoryService(es, principal_for(f"ada@{org}", org_domains=[org]), cfg)
+    boss = MemoryService(es, principal_for(f"boss@{org}", org_domains=[org], admins=[f"boss@{org}"]), cfg)
+
+    await ada.create_team("archive")
+    scope = ada.scope("team", "archive")
+    old, _ = await ada.remember(scope=scope, key="tone", content="Use a concise tone.")
+    assert await ada.delete_team("archive") is True
+    with pytest.raises(Conflict, match="cannot be reused"):
+        await ada.create_team("archive")
+    with pytest.raises(Forbidden):
+        await ada.memories(scopes=[scope])
+    assert [m.id for m in await boss.memories(scopes=[scope], statuses=None)] == [old.id]   # data kept
+
+    es.rt.settings.retention.consolidation_event_limit = 1
+    await ada.observe("My favorite language is Python.", session="batch")
+    await ada.observe("My timezone is UTC", session="batch")
+    await ada.consolidate(["batch"])
+    assert next(s for s in await ada.sessions() if s["session_id"] == "batch")["pending_events"] == 1
+    await ada.consolidate(["batch"])
+    assert next(s for s in await ada.sessions() if s["session_id"] == "batch")["pending_events"] == 0
+
+    async def lost_bump(tenant_id):
+        return False
+
+    row, _ = await ada.remember(scope=ada.principal.user_scope, key="pet", content="Ada has a cat.")
+    with patch.object(es.rt, "bump_generation", side_effect=lost_bump):
+        receipt = await ada.forget([row.id])
+    assert receipt.incomplete == ("recall_cache",) and receipt.planes["store"] == 1
