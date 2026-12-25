@@ -5,10 +5,14 @@
     python -m benchmarks.run --scale 1000,10000                # latency scaling per backend
 
 Suites
-  quality       recall@1, recall@5, MRR for 40 paraphrased questions hidden among distractors
-  latency       remember throughput; recall p50/p95/p99 cold (cache off) and warm (cache hit)
+  quality       recall@1, recall@5, MRR for 40 paraphrased questions hidden among distractors,
+                with 95% Wilson confidence intervals (n=40 is small: read the interval, not the point)
+  latency       remember throughput; query embedding; retrieval (cache off, embedding excluded);
+                end-to-end recall (uncached embedding + retrieval); cached recall
   precedence    fraction of scope-conflict cases resolved to the expected scope
-  consolidation grounding gate precision/recall on grounded vs fabricated candidates
+  consolidation grounding gate on a *scripted* candidate list (it tests the gate, not a real LLM)
+  concurrency   N concurrent writers of one key through separate engine instances on a shared
+                backend (simulates several service replicas): exactly one ACTIVE version must remain
 
 Results: benchmarks/results/<timestamp>.json and benchmarks/results/latest.md, with pinned
 embedding model ids, dimensions, backend engines, hardware and library versions.
@@ -20,6 +24,8 @@ import argparse
 import asyncio
 import datetime as dt
 import json
+import math
+import os
 import pathlib
 import platform
 import statistics
@@ -48,6 +54,16 @@ def settings_for(backend: str, embedder: str, dims: int, redis_url: str) -> Sett
     s.redis.vectorset_quant = QUANT
     s.redis.key_prefix = f"bench-{uuid.uuid4().hex[:6]}"
     return s
+
+
+def wilson(successes: float, n: int, z: float = 1.96) -> list[float]:
+    """95% Wilson score interval for a binomial proportion."""
+    if n == 0:
+        return [0.0, 1.0]
+    p = successes / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return [round(max(0.0, centre - half), 3), round(min(1.0, centre + half), 3)]
 
 
 def pct(values: list[float], q: float) -> float:
@@ -81,8 +97,8 @@ async def quality(es: Everstate) -> dict[str, Any]:
         if rank != 1:
             misses.append({"key": key, "got": keys[:1]})
     n = len(TARGETS)
-    return {"recall@1": round(r1 / n, 3), "recall@5": round(r5 / n, 3), "mrr": round(rr / n, 3), "n": n,
-            "misses": misses[:10]}
+    return {"recall@1": round(r1 / n, 3), "recall@1_ci95": wilson(r1, n), "recall@5": round(r5 / n, 3),
+            "recall@5_ci95": wilson(r5, n), "mrr": round(rr / n, 3), "n": n, "misses": misses[:10]}
 
 
 async def latency(es: Everstate, rounds: int) -> dict[str, Any]:
@@ -93,14 +109,18 @@ async def latency(es: Everstate, rounds: int) -> dict[str, Any]:
         cold.append((await es.recall(TENANT, q, scopes=[USER], use_cache=False)).latency_ms)
         await es.recall(TENANT, q, scopes=[USER])                       # populate cache
         warm.append((await es.recall(TENANT, q, scopes=[USER])).latency_ms)
-    inner = getattr(es.rt.embedder, "inner", es.rt.embedder)
-    embed = []
+    from everstate.serving import unwrap
+
+    inner = unwrap(es.rt.embedder)    # the raw model: no embedding cache, no retry wrapper
+    embed, e2e = [], []
     for i in range(min(rounds, 20)):
         t0 = time.perf_counter()
         await inner.embed([f"{questions[i % len(questions)]} #{uuid.uuid4().hex[:4]}"])
         embed.append((time.perf_counter() - t0) * 1000)
+        e2e.append(embed[-1] + cold[i % len(cold)])
     return {"query_embed_ms": {"p50": pct(embed, .5), "p95": pct(embed, .95)},
             "recall_cold_ms": {"p50": pct(cold, .5), "p95": pct(cold, .95), "p99": pct(cold, .99)},
+            "recall_e2e_ms": {"p50": pct(e2e, .5), "p95": pct(e2e, .95)},
             "recall_warm_ms": {"p50": pct(warm, .5), "p95": pct(warm, .95), "p99": pct(warm, .99)}}
 
 
@@ -139,6 +159,28 @@ async def consolidation(es: Everstate) -> dict[str, Any]:
             "fabricated_accepted": sorted(accepted & fabricated), "candidates": len(CONSOLIDATION_CANDIDATES)}
 
 
+async def concurrency(backend: str, dims: int, redis_url: str, writers: int = 40, replicas: int = 4) -> dict[str, Any]:
+    """Writers spread over `replicas` engine instances. For `local` each instance has its own
+    in-process store, so only one replica is meaningful; Redis is shared like production."""
+    from everstate.domain import MemoryStatus
+
+    replicas = replicas if backend == "redis" else 1
+    base = settings_for(backend, "hashing", dims, redis_url)
+    engines = []
+    for _ in range(replicas):
+        s = base.model_copy(deep=True)
+        engines.append(Everstate.from_settings(s))
+    started = time.perf_counter()
+    await asyncio.gather(*(engines[i % replicas].remember(TENANT, ACTOR, scope=USER, key="contended",
+                                                          content=f"Contended value {i}.") for i in range(writers)))
+    elapsed = time.perf_counter() - started
+    rows = await engines[0].rt.store.find(TENANT, key="contended", limit=10_000)
+    for es in engines:
+        await es.aclose()
+    return {"writers": writers, "replicas": replicas, "versions": len(rows),
+            "active": sum(m.status is MemoryStatus.ACTIVE for m in rows), "writes_per_s": round(writers / elapsed, 1)}
+
+
 async def run_one(backend: str, embedder: str, dims: int, n_distractors: int, rounds: int, redis_url: str) -> dict[str, Any]:
     s = settings_for(backend, embedder, dims, redis_url)
     async with Everstate.from_settings(s) as es:
@@ -151,24 +193,36 @@ async def run_one(backend: str, embedder: str, dims: int, n_distractors: int, ro
         }
         out["precedence"] = await precedence(es)
         out["consolidation"] = await consolidation(es)
-        return out
+    out["concurrency"] = await concurrency(backend, dims, redis_url)
+    return out
 
 
 def markdown(report: dict[str, Any]) -> str:
     lines = [f"Run {report['timestamp']} · everstate {report['everstate']} · {report['machine']} · Redis vector quantization {report.get('redis_vectorset_quant')}", "",
-             "Retrieve = vector search + hydrate + score + arbitrate, recall cache off, query embedding excluded (shown separately).", "",
-             "| backend | embedder (model, dims) | corpus | recall@1 | recall@5 | MRR | query embed p50 (ms) | retrieve p50 / p95 (ms) | cached recall p50 (ms) | remember/s |",
-             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+             "Retrieve = vector search + hydrate + score + arbitrate with the recall cache off and the query embedding excluded.",
+             "End-to-end = an uncached query embedding plus retrieval: what a first-time question costs.",
+             f"Quality: {report['runs'][0]['quality']['n']} hand-written paraphrase questions; brackets are 95% Wilson intervals.", "",
+             "| backend | embedder (model, dims) | corpus | recall@1 [95% CI] | recall@5 [95% CI] | MRR | query embed p50 | retrieve p50 / p95 | end-to-end p50 / p95 | cached recall p50 | remember/s |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for r in report["runs"]:
         q, lat = r["quality"], r["latency"]
+        ci1, ci5 = q["recall@1_ci95"], q["recall@5_ci95"]
         lines.append(f"| {r['backend']} ({r['index_engine']}) | {r['embedding_model']}, {r['dimensions']} | {r['corpus']:,} | "
-                     f"{q['recall@1']:.2f} | {q['recall@5']:.2f} | {q['mrr']:.2f} | {lat['query_embed_ms']['p50']} | "
-                     f"{lat['recall_cold_ms']['p50']} / {lat['recall_cold_ms']['p95']} | {lat['recall_warm_ms']['p50']} | "
+                     f"{q['recall@1']:.2f} [{ci1[0]:.2f}, {ci1[1]:.2f}] | {q['recall@5']:.2f} [{ci5[0]:.2f}, {ci5[1]:.2f}] | "
+                     f"{q['mrr']:.2f} | {lat['query_embed_ms']['p50']} ms | "
+                     f"{lat['recall_cold_ms']['p50']} / {lat['recall_cold_ms']['p95']} ms | "
+                     f"{lat['recall_e2e_ms']['p50']} / {lat['recall_e2e_ms']['p95']} ms | {lat['recall_warm_ms']['p50']} ms | "
                      f"{r['remember_per_s']:,.0f} |")
     gov = report["runs"][0]
-    lines += ["", f"Scope precedence accuracy: {gov['precedence']['accuracy']:.0%} ({gov['precedence']['cases']} cases) · "
-              f"consolidation gate precision {gov['consolidation']['precision']:.0%}, recall {gov['consolidation']['recall']:.0%}, "
-              f"fabricated accepted: {gov['consolidation']['fabricated_accepted'] or 'none'}"]
+    lines += ["", f"Scope precedence: {gov['precedence']['accuracy']:.0%} of {gov['precedence']['cases']} hand-written cases. "
+              f"Consolidation gate on a scripted list of {gov['consolidation']['candidates']} candidates (no real LLM): "
+              f"precision {gov['consolidation']['precision']:.0%}, recall {gov['consolidation']['recall']:.0%}, "
+              f"fabricated accepted: {gov['consolidation']['fabricated_accepted'] or 'none'}.", "",
+              "| backend | concurrent writers | engine replicas | versions stored | ACTIVE versions | writes/s |",
+              "|---|---:|---:|---:|---:|---:|"]
+    for r in report["runs"]:
+        c = r["concurrency"]
+        lines.append(f"| {r['backend']} | {c['writers']} | {c['replicas']} | {c['versions']} | {c['active']} | {c['writes_per_s']:,.0f} |")
     if report.get("scaling"):
         lines += ["", "| backend | corpus | recall p50 cold (ms) | p95 (ms) |", "|---|---:|---:|---:|"]
         for s in report["scaling"]:
@@ -191,6 +245,16 @@ async def scaling(backends: list[str], sizes: list[int], dims: int, redis_url: s
     return rows
 
 
+def _redis_up(url: str) -> bool:
+    try:
+        import redis
+
+        return bool(redis.Redis.from_url(url, socket_connect_timeout=0.5).ping())
+    except Exception:
+        print(f"  (skipping redis: not reachable at {url})")
+        return False
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backends", default="local,redis")
@@ -199,15 +263,16 @@ async def main() -> None:
     ap.add_argument("--distractors", type=int, default=960)
     ap.add_argument("--rounds", type=int, default=80)
     ap.add_argument("--scale", default="", help="comma-separated corpus sizes for the scaling suite")
-    ap.add_argument("--redis-url", default="redis://localhost:6379/14")
+    ap.add_argument("--redis-url", default=os.environ.get("EVERSTATE_TEST_REDIS_URL", "redis://localhost:6379/0"))
     ap.add_argument("--vectorset-quant", default="Q8", choices=["Q8", "NOQUANT", "BIN"])
     a = ap.parse_args()
     global QUANT
     QUANT = a.vectorset_quant
 
     runs = []
+    backends = [b for b in a.backends.split(",") if b != "redis" or _redis_up(a.redis_url)]
     for embedder in a.embedders.split(","):
-        for backend in a.backends.split(","):
+        for backend in backends:
             print(f"▶ {backend} · {embedder}")
             runs.append(await run_one(backend, embedder, a.dims, a.distractors, a.rounds, a.redis_url))
             q = runs[-1]["quality"]
@@ -219,7 +284,7 @@ async def main() -> None:
         "machine": f"{platform.system()} {platform.machine()} · Python {platform.python_version()}",
         "redis_vectorset_quant": QUANT,
         "runs": runs,
-        "scaling": await scaling(a.backends.split(","), [int(x) for x in a.scale.split(",") if x], a.dims, a.redis_url)
+        "scaling": await scaling(backends, [int(x) for x in a.scale.split(",") if x], a.dims, a.redis_url)
         if a.scale else [],
     }
     RESULTS.mkdir(exist_ok=True)

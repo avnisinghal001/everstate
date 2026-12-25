@@ -27,7 +27,16 @@ from everstate.vectors import check_dimensions, cosine
 class InMemoryStore:
     def __init__(self) -> None:
         self._rows: dict[str, dict[str, Memory]] = defaultdict(dict)
+        self._active: dict[tuple[str, str, str], set[str]] = defaultdict(set)   # (tenant, scope, key) -> ids
         self._lock = asyncio.Lock()
+
+    def _store(self, m: Memory) -> None:
+        old = self._rows[m.tenant_id].get(m.id)
+        if old is not None:
+            self._active[(old.tenant_id, old.scope.key, old.key)].discard(old.id)
+        self._rows[m.tenant_id][m.id] = m
+        if m.status is MemoryStatus.ACTIVE:
+            self._active[(m.tenant_id, m.scope.key, m.key)].add(m.id)
 
     async def put(self, memory: Memory) -> None:
         await self.put_many([memory])
@@ -35,18 +44,17 @@ class InMemoryStore:
     async def put_many(self, memories: Sequence[Memory]) -> None:
         async with self._lock:
             for m in memories:
-                self._rows[m.tenant_id][m.id] = m
+                self._store(m)
 
     async def write_versioned(self, memory: Memory, *, expect: MemoryStatus | None = None) -> VersionedWrite:
         async with self._lock:
             rows = self._rows[memory.tenant_id]
             current = rows.get(memory.id)
-            active = [m for m in rows.values()
-                      if m.scope == memory.scope and m.key == memory.key and m.status is MemoryStatus.ACTIVE
-                      and not m.expired]
+            ids = self._active.get((memory.tenant_id, memory.scope.key, memory.key), set())
+            active = [m for i in ids if (m := rows.get(i)) is not None and not m.expired]
             outcome, writes = plan_versioned_write(memory, active, current, expect)
             for m in writes:
-                rows[m.id] = m
+                self._store(m)
             return outcome
 
     async def update_many(self, tenant_id: str, ids: Sequence[str],
@@ -62,7 +70,7 @@ class InMemoryStore:
                 if new is not None:
                     if new.id != m.id or new.tenant_id != m.tenant_id:
                         raise ValueError("update_many must not change id or tenant")
-                    rows[i] = new
+                    self._store(new)
                     out.append(new)
             return out
 
@@ -96,7 +104,13 @@ class InMemoryStore:
     async def delete(self, tenant_id: str, ids: Sequence[str]) -> int:
         async with self._lock:
             rows = self._rows.get(tenant_id, {})
-            return sum(1 for i in dict.fromkeys(ids) if rows.pop(i, None) is not None)
+            removed = 0
+            for i in dict.fromkeys(ids):
+                m = rows.pop(i, None)
+                if m is not None:
+                    self._active[(m.tenant_id, m.scope.key, m.key)].discard(m.id)
+                    removed += 1
+            return removed
 
     async def health(self) -> Mapping[str, Any]:
         return {"ok": True, "backend": "memory", "durable": False, "tenants": len(self._rows)}

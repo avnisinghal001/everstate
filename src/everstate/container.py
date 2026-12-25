@@ -25,8 +25,8 @@ def build_runtime(settings: Settings | None = None, *, registry: Registry | None
         return reg.build(port, name, settings, ctx)
 
     cache = SafeCache(make("cache", settings.cache))
-    embedder = ResilientEmbedder(make("embedder", settings.embedder),
-                                 timeout=settings.embedding.timeout_seconds, retries=settings.llm_settings.retries)
+    embedder = ResilientEmbedder(make("embedder", settings.embedder), timeout=settings.embedding.timeout_seconds,
+                                 retries=settings.llm_settings.retries, batch_size=settings.embedding.batch_size)
     if settings.cache != "none":
         embedder = CachedEmbedder(embedder, cache, settings.recall.embedding_cache_ttl_seconds)
     llm = ResilientLLM(make("llm", settings.llm),

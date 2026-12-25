@@ -3,7 +3,8 @@
 Layout per tenant (all keys share the `{tenant}` hash tag):
     es:m:{t}:<id>    HASH  doc=<json>, t, s, k, st, u   (+ vec when the Query Engine index is colocated)
     es:z:{t}         ZSET  id -> updated_at              (newest-first listing)
-    es:k:{t}:<key>   SET   ids sharing a canonical key   (arbitration / supersession lookups)
+    es:k:{t}:<key>   SET   ids sharing a canonical key   (history / find by key)
+    es:a:{t}:<s>:<key> SET ACTIVE ids for one (scope, key) (what versioned writes WATCH)
 Session-scope memories get PEXPIREAT so working memory evaporates on its own.
 
 Atomicity: write_versioned and update_many use optimistic transactions (WATCH the
@@ -13,8 +14,10 @@ tenant shares the `{tenant}` hash tag, so the transaction is single-slot in clus
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import random
 from typing import Any, Callable, Mapping, Sequence
 
 from everstate.domain import (
@@ -58,6 +61,11 @@ class RedisMemoryStore:
         pipe.hset(key, mapping=self._fields(m))
         pipe.zadd(self._k.timeline(m.tenant_id), {m.id: m.updated_at})
         pipe.sadd(self._k.by_key(m.tenant_id, m.key), m.id)
+        active = self._k.active(m.tenant_id, m.scope.key, m.key)
+        if m.status is MemoryStatus.ACTIVE:
+            pipe.sadd(active, m.id)
+        else:
+            pipe.srem(active, m.id)
         if m.expires_at is not None:
             pipe.pexpireat(key, int(m.expires_at * 1000))
 
@@ -103,18 +111,18 @@ class RedisMemoryStore:
 
     async def write_versioned(self, memory: Memory, *, expect: MemoryStatus | None = None) -> VersionedWrite:
         t = memory.tenant_id
-        by_key = self._k.by_key(t, memory.key)
-        for _ in range(_TX_RETRIES):
+        active_key = self._k.active(t, memory.scope.key, memory.key)
+        for attempt in range(_TX_RETRIES):
             async with self._r.pipeline(transaction=True) as pipe:
                 try:
-                    await pipe.watch(by_key, self._k.memory(t, memory.id))
-                    ids = [i.decode() for i in await pipe.smembers(by_key)]
+                    await pipe.watch(active_key, self._k.memory(t, memory.id))
+                    ids = [i.decode() for i in await pipe.smembers(active_key)]
                     if ids:
                         await pipe.watch(*[self._k.memory(t, i) for i in ids])
                     rows = await self._read_watched(pipe, t, list(dict.fromkeys([*ids, memory.id])))
                     current = rows.get(memory.id)
-                    active = [m for m in rows.values()
-                              if m.scope == memory.scope and m.key == memory.key and m.status is MemoryStatus.ACTIVE]
+                    active = [m for i, m in rows.items() if i in ids
+                              and m.scope == memory.scope and m.key == memory.key and m.status is MemoryStatus.ACTIVE]
                     outcome, writes = plan_versioned_write(memory, active, current, expect)
                     pipe.multi()
                     for m in writes:
@@ -122,6 +130,7 @@ class RedisMemoryStore:
                     await pipe.execute()
                     return outcome
                 except WatchError:
+                    await asyncio.sleep(random.uniform(0, 0.002 * (attempt + 1)))   # de-synchronise losers
                     continue
         raise Conflict(f"write_versioned for key {memory.key!r} kept losing races; retry later")
 
@@ -202,6 +211,7 @@ class RedisMemoryStore:
             pipe.zrem(self._k.timeline(tenant_id), *ids)
             for m in docs:
                 pipe.srem(self._k.by_key(tenant_id, m.key), m.id)
+                pipe.srem(self._k.active(tenant_id, m.scope.key, m.key), m.id)
             results = await pipe.execute()
         return sum(int(r) for r in results[: len(ids)])
 

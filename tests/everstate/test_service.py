@@ -240,3 +240,16 @@ async def test_unknown_event_cannot_reach_another_tenant(people, es):
                                     session_id="eve@globex.com/x", payload={"text": "My name is Eve."}))
     state = await eve.consolidate(["x"])                       # Eve's tenant is globex.com
     assert state.proposals == []
+
+
+async def test_batch_writes_keep_order_within_a_key(es):
+    from everstate.domain import Memory, Provenance
+
+    user = Scope.parse("user:ada@acme.com")
+    batch = [Memory(tenant_id="acme.com", scope=user, kind=MemoryKind.FACT, key=k, content=c,
+                    provenance=Provenance("test", "ada@acme.com"))
+             for k, c in [("a", "Alpha one."), ("b", "Beta one."), ("a", "Alpha two."), ("c", "Gamma one.")]]
+    stored = await es.remember_many("acme.com", "ada@acme.com", batch)
+    assert [m.content for m in stored] == ["Alpha one.", "Beta one.", "Alpha two.", "Gamma one."]
+    rows = await es.rt.store.find("acme.com", key="a", limit=10)
+    assert {m.content: m.status for m in rows} == {"Alpha two.": MemoryStatus.ACTIVE, "Alpha one.": MemoryStatus.SUPERSEDED}

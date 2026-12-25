@@ -143,10 +143,10 @@ export default function App() {
             </div>
             </div>
             <div className="side-proof" aria-label="Measured results">
-              <div><b>1.3 ms</b><span>median recall on Redis, 1k memories</span></div>
-              <div><b>0.70</b><span>top-1 recall on reworded questions</span></div>
-              <div><b>0 / 3</b><span>fabricated memories let through</span></div>
-              <div><b>15+</b><span>adapters behind 7 interfaces</span></div>
+              <div><b>1</b><span>active version after 40 concurrent writers on 4 replicas</span></div>
+              <div><b>0</b><span>proposals recallable before someone approves them</span></div>
+              <div><b>3</b><span>backends tested on every change: in-process, Redis 8, Spanner emulator</span></div>
+              <div><b>8</b><span>ports, each with a contract kit</span></div>
             </div>
           </div>
           <div className="scene-wrap">
@@ -205,7 +205,7 @@ export default function App() {
                     {[["embed", 6], ["search", 62], ["hydrate", 18], ["score", 4], ["arbitrate", 4]].map(([s, w]) => (
                       <div className="bar-row" key={String(s)}><span className="d">{s}</span><i style={{ inlineSize: `${w}%` }} /><span>{(Number(w) / 70).toFixed(2)}</span></div>
                     ))}
-                    <div style={{ marginTop: 10 }}><span className="c">→</span> 2 memories · 1 suppressed · <span className="c">1.3 ms</span></div>
+                    <div style={{ marginTop: 10 }}><span className="c">→</span> 2 memories · 1 suppressed · <span className="c">full trace</span></div>
                     <div className="d">diet 0.81 = 0.75·sim + 0.15·recency + 0.10·conf + 0.20·utility</div>
                   </div>
                 </div>
@@ -284,34 +284,36 @@ export default function App() {
           <div className="wrap">
             <Head kicker="Benchmarks" title="Measured, not promised.">
               40 questions reworded so they share almost no words with the memory that answers them, hidden among 960
-              look-alike memories. Reproduce it with <span className="mono">make bench-full</span>.
+              look-alike memories. With n = 40, read the confidence interval, not the point. Reproduce it with{" "}
+              <span className="mono">make bench-full</span>.
             </Head>
             <div className="bench">
               <div className="chart reveal">
                 <h3>Finding the right memory</h3>
                 <p className="sub">Top-1 recall on reworded questions, 1,000 memories (higher is better)</p>
-                {[["EmbeddingGemma · Redis", 0.7, true], ["EmbeddingGemma · exact scan", 0.7, true], ["Keyword hashing (no model)", 0.15, false]].map(([l, v, c]) => (
+                {[["EmbeddingGemma (Nov 2026 run)", 0.7, true], ["Keyword hashing, no model (Dec 2026)", 0.15, false]].map(([l, v, c]) => (
                   <div className="hbar" key={String(l)}><span>{l}</span><div className="track"><div className={`fill ${c ? "clay" : ""}`} style={{ transform: `scaleX(${v})` }} /></div><span className="v">{Number(v).toFixed(2)}</span></div>
                 ))}
-                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>Top-5 recall: 0.80 with EmbeddingGemma, 0.17 without a model.</p>
+                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>95% intervals: 0.70 is [0.55, 0.82]; 0.15 is [0.07, 0.29]. The EmbeddingGemma run predates the unified engine and has not been re-measured.</p>
               </div>
               <div className="chart reveal">
                 <h3>Staying fast as memory grows</h3>
                 <p className="sub">Median retrieval time in milliseconds (lower is better, log scale)</p>
-                {[["Redis · 1k memories", 1.4, true], ["Redis · 10k memories", 1.9, true], ["Exact scan · 1k", 28.2, false], ["Exact scan · 10k", 278.9, false]].map(([l, v, c]) => (
-                  <div className="hbar" key={String(l)}><span>{l}</span><div className="track"><div className={`fill ${c ? "clay" : ""}`} style={{ transform: `scaleX(${Math.log10(Number(v) + 1) / Math.log10(300)})` }} /></div><span className="v">{Number(v).toFixed(1)}</span></div>
+                {[["Redis · 1k memories", 5.4, true], ["Redis · 10k memories", 10.4, true], ["Exact scan · 1k", 91.1, false], ["Exact scan · 10k", 563.0, false]].map(([l, v, c]) => (
+                  <div className="hbar" key={String(l)}><span>{l}</span><div className="track"><div className={`fill ${c ? "clay" : ""}`} style={{ transform: `scaleX(${Math.log10(Number(v) + 1) / Math.log10(600)})` }} /></div><span className="v">{Number(v).toFixed(1)}</span></div>
                 ))}
-                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>10× more memories cost Redis +0.5 ms; a brute-force scan gets 10× slower.</p>
+                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>10× more memories roughly double Redis retrieval time; a brute-force scan gets 6× slower.</p>
               </div>
             </div>
             <div className="gov">
-              <div className="reveal"><b>0 of 3</b><span>fabricated memories accepted by the consolidation gate (4/4 grounded ones kept)</span></div>
-              <div className="reveal"><b>3 of 3</b><span>scope conflicts resolved to the right rule</span></div>
-              <div className="reveal"><b>98.5%</b><span>agreement between fast (HNSW) and exact search, top-5</span></div>
+              <div className="reveal"><b>0 of 3</b><span>fabricated candidates passed the grounding gate (scripted candidates, not a live model)</span></div>
+              <div className="reveal"><b>3 of 3</b><span>hand-written scope conflicts resolved to the right rule</span></div>
+              <div className="reveal"><b>1 of 40</b><span>versions left ACTIVE after 40 concurrent writes of one key across 4 engine replicas</span></div>
             </div>
             <p className="fine">
-              MacBook (Apple silicon), Redis 8.10 vector sets, EmbeddingGemma via Ollama, 24 Nov 2026. Retrieval excludes
-              embedding the question (about 85 ms on CPU). A synthetic workload; public long-memory benchmarks are next.
+              Latency: MacBook (Apple silicon) shared with other workloads, Redis 8.2 Query Engine in Docker, hashing embedder,
+              25 Dec 2026; retrieval excludes embedding the question. Treat absolute numbers as indicative. A synthetic
+              workload; public long-memory benchmarks are next.
             </p>
           </div>
         </section>

@@ -16,9 +16,11 @@ Index failures are retried, then recorded in `index_errors` and an `index.repair
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from everstate.domain import Conflict, Event, Memory, MemoryStatus, ScopeLevel
 from everstate.ports import EmbedTask, IndexEntry
@@ -28,6 +30,7 @@ from everstate.serving import call_with_retries
 from .core import Pipeline, StageState
 
 log = logging.getLogger("everstate.remember")
+MAX_PARALLEL_WRITES = 16   # bounded: each write holds a backend connection / transaction
 
 
 @dataclass
@@ -84,13 +87,30 @@ class Persist:
     name = "persist"
 
     async def __call__(self, s: RememberState) -> RememberState:
-        for m in s.incoming:
-            try:
-                outcome = await s.rt.store.write_versioned(m, expect=s.expect)
-            except Conflict:
-                if s.expect is None:
-                    raise
-                s.conflicts.append(m.id)   # e.g. already promoted/rejected by someone else
+        # Memories for different (scope, key) slots cannot conflict, so their transactions run
+        # concurrently; writes to the same slot stay in input order (later input = newer version).
+        groups: dict[tuple[str, str, str], list[int]] = {}
+        for i, m in enumerate(s.incoming):
+            groups.setdefault((m.tenant_id, m.scope.key, m.key), []).append(i)
+        outcomes: dict[int, Any] = {}
+        gate = asyncio.Semaphore(MAX_PARALLEL_WRITES)
+
+        async def write_group(indexes: list[int]) -> None:
+            for i in indexes:
+                m = s.incoming[i]
+                try:
+                    async with gate:
+                        outcomes[i] = await s.rt.store.write_versioned(m, expect=s.expect)
+                except Conflict:
+                    if s.expect is None:
+                        raise
+                    outcomes[i] = None   # e.g. already promoted or rejected by someone else
+
+        results = await asyncio.gather(*(write_group(ix) for ix in groups.values()), return_exceptions=True)
+        for i in sorted(outcomes):   # record everything that committed, even if another group failed
+            outcome = outcomes[i]
+            if outcome is None:
+                s.conflicts.append(s.incoming[i].id)
                 continue
             s.results.append(outcome.result)
             if outcome.written is not None:
@@ -98,6 +118,9 @@ class Persist:
             if outcome.duplicate is not None:
                 s.duplicates.append(outcome.duplicate)
             s.superseded += outcome.superseded
+        errors = [r for r in results if isinstance(r, BaseException)]
+        if errors:
+            raise errors[0]
         return s
 
 
@@ -140,13 +163,18 @@ class Emit:
     name = "emit"
 
     async def __call__(self, s: RememberState) -> RememberState:
-        for m in s.written:
-            await s.rt.events.append(Event(
-                tenant_id=m.tenant_id, kind="memory.written", actor=s.actor, scope=m.scope,
-                session_id=m.provenance.session_id,
-                payload={"memory_id": m.id, "key": m.key, "status": m.status.value, "supersedes": m.supersedes,
-                         "version": m.version},
-            ))
+        gate = asyncio.Semaphore(MAX_PARALLEL_WRITES)
+
+        async def emit(m: Memory) -> None:
+            async with gate:
+                await s.rt.events.append(Event(
+                    tenant_id=m.tenant_id, kind="memory.written", actor=s.actor, scope=m.scope,
+                    session_id=m.provenance.session_id,
+                    payload={"memory_id": m.id, "key": m.key, "status": m.status.value, "supersedes": m.supersedes,
+                             "version": m.version},
+                ))
+
+        await asyncio.gather(*(emit(m) for m in s.written))
         return s
 
 

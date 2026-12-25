@@ -129,3 +129,21 @@ async def test_llm_failure_during_consolidation_leaves_events_for_a_retry():
     es.rt.llm.inner = real
     state = await es.end_session(TENANT, ACTOR, "s", target=USER)                  # same events, processed now
     assert [p.key for p in state.proposals] == ["favorite_language"]
+
+
+async def test_embedding_timeouts_apply_per_chunk():
+    from everstate.serving import ResilientEmbedder
+
+    class Slow:
+        model_id, dimensions = "slow", 4
+        calls: list[int] = []
+
+        async def embed(self, texts, *, task=None):
+            self.calls.append(len(texts))
+            await asyncio.sleep(0.01 * len(texts))        # 10 ms per text
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    inner = Slow()
+    emb = ResilientEmbedder(inner, timeout=0.15, retries=0, batch_size=8)   # 50 texts in one call would take 0.5 s
+    assert len(await emb.embed([f"t{i}" for i in range(50)])) == 50
+    assert inner.calls == [8, 8, 8, 8, 8, 8, 2]

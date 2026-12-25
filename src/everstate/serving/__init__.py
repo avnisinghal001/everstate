@@ -145,15 +145,22 @@ class CachedEmbedder:
 
 
 class ResilientEmbedder:
-    def __init__(self, inner: Embedder, *, timeout: float, retries: int) -> None:
+    """Timeout and retries apply per chunk of `batch_size` texts, so a large import does not
+    hit a timeout sized for one request, and a retry repeats only the failed chunk."""
+
+    def __init__(self, inner: Embedder, *, timeout: float, retries: int, batch_size: int = 64) -> None:
         self.inner = inner
         self.model_id = inner.model_id
         self.dimensions = inner.dimensions
-        self._timeout, self._retries = timeout, retries
+        self._timeout, self._retries, self._batch = timeout, retries, max(1, batch_size)
 
     async def embed(self, texts: Sequence[str], *, task: EmbedTask = EmbedTask.DOCUMENT) -> list[list[float]]:
-        return await call_with_retries(lambda: self.inner.embed(texts, task=task), timeout=self._timeout,
-                                       retries=self._retries, what=f"embed[{self.model_id}]")
+        out: list[list[float]] = []
+        for start in range(0, len(texts), self._batch):
+            chunk = list(texts[start:start + self._batch])
+            out += await call_with_retries(lambda: self.inner.embed(chunk, task=task), timeout=self._timeout,
+                                           retries=self._retries, what=f"embed[{self.model_id}]")
+        return out
 
     async def health(self) -> Mapping[str, Any]:
         inner = getattr(self.inner, "health", None)
