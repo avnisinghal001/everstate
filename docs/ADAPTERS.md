@@ -29,7 +29,7 @@ in `tests/everstate/test_contracts.py`, against the in-process backend and real 
 | `MemoryStore` | system of record | tenant-partitioned; `get_many` keeps id order; `find` filters scope/status/kind/key newest first; expired rows never returned; **`write_versioned` is atomic: N concurrent writers of one (scope, key) leave exactly one ACTIVE row with versions 1..N; promotion with `expect=PROPOSED` succeeds once; `update_many` loses no concurrent updates** (`check_store`, `check_store_concurrency`) |
 | `VectorIndex` | nearest-neighbour search | cosine in [-1, 1], best first; scope and kind filters applied before ranking; tenant isolation; deletes and expiries respected; `colocated=True` when vectors live in the store rows (Spanner) |
 | `EventLog` | append-only activity | tenant-isolated; chronological; filters on kind, `since_ts` (exclusive), session and actor; `limit` keeps the oldest matches, or the newest with `newest=True`; expired events hidden; `delete(ids)` |
-| `Directory` | authorization facts (teams, agents, API keys) | JSON documents per (tenant, kind, id); `update` is an atomic read-modify-write; ordered `list` |
+| `Directory` | coordination facts: teams, agents, API keys and consolidation checkpoints | JSON documents per (tenant, kind, id); `update` is an atomic read-modify-write; ordered `list` |
 | `Cache` | bytes KV with TTL | missing returns `None`; `get_many` keeps order. The runtime wraps it in `SafeCache`, so failures degrade to misses |
 | `Embedder` | text to unit vectors; `model_id`, `dimensions` | `task=QUERY` vs `DOCUMENT`; deterministic for a given model |
 | `LLM` | text or schema-constrained JSON | honours `json_schema`; reports `model_id` |
