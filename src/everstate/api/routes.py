@@ -14,7 +14,6 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from everstate.domain import Event, Forbidden, Memory, MemoryKind, MemoryStatus, RecallResult
-from everstate.engine import Everstate
 from everstate.service import MemoryService, ServiceConfig
 
 router = APIRouter(prefix="/api/v2", tags=["everstate"])
@@ -335,12 +334,9 @@ async def chat(body: ChatBody, request: Request) -> Any:
 async def research(body: ResearchBody, request: Request) -> Any:
     """Recall first; on a miss ask the configured researcher. Findings return as sourced proposals."""
     svc = service(request)
-    engine: Everstate = svc.es
-    scopes = await svc.readable_scopes()
-    result, proposals = await engine.recall_or_research(svc.tenant, svc.email, body.question, scopes=scopes,
-                                                        target=svc.principal.user_scope)
+    result, proposals = await svc.research(body.question)
     return {"answered_from_memory": not proposals and bool(result.memories), "recall": recall_json(result),
-            "proposals": [memory_json(m) for m in proposals], "researcher": engine.rt.researcher.model_id}
+            "proposals": [memory_json(m) for m in proposals], "researcher": svc.es.rt.researcher.model_id}
 
 
 # ---------------------------------------------------------------- directory
@@ -402,7 +398,4 @@ async def revoke_api_key(key_id: str, request: Request) -> Any:
 
 @router.post("/admin/reindex")
 async def reindex(request: Request) -> Any:
-    p = request.state.principal
-    if not p.is_admin:
-        raise Forbidden("only tenant admins can rebuild the index")
-    return {"indexed": await request.app.state.engine.reindex(p.tenant_id)}
+    return {"indexed": await service(request).reindex()}

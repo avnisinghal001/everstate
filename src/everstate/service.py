@@ -177,6 +177,19 @@ class MemoryService:
         await self._rows_checked(ids, Action.DELETE)
         return await self.es.forget(self.tenant, self.email, ids)
 
+    async def research(self, question: str) -> tuple[RecallResult, list[Memory]]:
+        """Recall over the caller's scopes; on a miss, ask the configured researcher. Findings are
+        filed as PROPOSED memories in the caller's own scope."""
+        return await self.es.recall_or_research(self.tenant, self.email, question,
+                                                scopes=await self.readable_scopes(),
+                                                target=self.principal.user_scope)
+
+    async def reindex(self) -> int:
+        """Rebuild the tenant's vector index from the store (tenant admins only)."""
+        if not self.principal.is_admin:
+            raise Forbidden("only tenant admins can rebuild the index")
+        return await self.es.reindex(self.tenant)
+
     # ------------------------------------------------------------------ review queue
     async def proposals(self, limit: int = 200) -> list[tuple[Memory, bool]]:
         """Pending proposals the caller can see, each with whether the caller may review it."""

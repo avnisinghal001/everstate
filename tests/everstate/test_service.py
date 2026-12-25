@@ -253,3 +253,28 @@ async def test_batch_writes_keep_order_within_a_key(es):
     assert [m.content for m in stored] == ["Alpha one.", "Beta one.", "Alpha two.", "Gamma one."]
     rows = await es.rt.store.find("acme.com", key="a", limit=10)
     assert {m.content: m.status for m in rows} == {"Alpha two.": MemoryStatus.ACTIVE, "Alpha one.": MemoryStatus.SUPERSEDED}
+
+
+async def test_research_files_sourced_findings_as_own_proposals(people, es):
+    from everstate.ports import Finding
+
+    class FakeResearcher:
+        model_id = "fake-search"
+
+        async def research(self, question, *, max_findings=5):
+            return [Finding("Lisbon is the capital of Portugal.", "https://example.org/lisbon", "Lisbon")]
+
+    ada = people["ada"]
+    result, proposals = await ada.research("What is the capital of Portugal?")      # default: no researcher
+    assert proposals == [] and result.memories == ()
+    es.rt.researcher = FakeResearcher()
+    _, proposals = await ada.research("What is the capital of Portugal?")
+    assert [(p.status, p.scope) for p in proposals] == [(MemoryStatus.PROPOSED, ada.principal.user_scope)]
+    assert proposals[0].metadata["source_url"] == "https://example.org/lisbon"
+    assert not (await people["bob"].proposals())                                   # other users never see it
+
+
+async def test_reindex_is_for_tenant_admins_only(people):
+    with pytest.raises(Forbidden):
+        await people["ada"].reindex()
+    assert await people["boss"].reindex() >= 0
