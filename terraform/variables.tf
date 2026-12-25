@@ -1,5 +1,5 @@
 variable "project_id" {
-  description = "The Google Cloud Project ID where ADK agents and services are deployed."
+  description = "The Google Cloud project that hosts the Everstate service and its Spanner database."
   type        = string
   default     = "your-gcp-project-id"
 }
@@ -11,15 +11,8 @@ variable "region" {
 }
 
 variable "model_name" {
-  description = "Gemini model for chat and consolidation (EVERSTATE_LLM_MODEL). Verify the id exists in your project's Vertex AI region before deploying."
+  description = "Gemini model for chat and consolidation (EVERSTATE_LLM_MODEL). Required: there is no safe default, so set an id that exists in your project's Vertex AI location."
   type        = string
-  default     = "gemini-3.8-flash"
-}
-
-variable "reasoning_model_name" {
-  description = "Unused by the service; kept so existing tfvars files stay valid."
-  type        = string
-  default     = "gemini-4-argon"
 }
 
 variable "bq_dataset_id" {
@@ -35,7 +28,7 @@ variable "bq_table_id" {
 }
 
 variable "spanner_instance_id" {
-  description = "The Google Cloud Spanner instance ID for agent memory."
+  description = "The Cloud Spanner instance that holds the Everstate database."
   type        = string
   default     = "everstate-spanner"
 }
@@ -44,12 +37,6 @@ variable "spanner_database_id" {
   description = "Spanner database holding the Everstate tables (EverstateMemories, EverstateEvents, EverstateDirectory)."
   type        = string
   default     = "everstate_memory"
-}
-
-variable "otel_to_cloud" {
-  description = "Enable OpenTelemetry exporting to Google Cloud Trace."
-  type        = bool
-  default     = true
 }
 
 variable "container_image" {
@@ -100,12 +87,6 @@ variable "firebase_app_id" {
   default     = "1:123456789012:web:your_app_id_here"
 }
 
-variable "authorized_invoker_members" {
-  description = "List of additional IAM members authorized to invoke backend Cloud Run services (e.g. user:developer@example.com or service accounts)."
-  type        = list(string)
-  default     = []
-}
-
 variable "iap_enabled" {
   description = "Enable Identity-Aware Proxy (IAP) or behind-IAP-proxy mode on Cloud Run services."
   type        = bool
@@ -114,18 +95,6 @@ variable "iap_enabled" {
 
 variable "iap_expected_audience" {
   description = "Expected audience (aud) claim for signed IAP JWT assertions from Google Cloud IAP."
-  type        = string
-  default     = ""
-}
-
-variable "iap_header_name" {
-  description = "HTTP header name for IAP JWT assertion or authenticated email."
-  type        = string
-  default     = "x-goog-iap-jwt-assertion"
-}
-
-variable "iap_proxy_url" {
-  description = "The external URL of the IAP proxy or Application Load Balancer."
   type        = string
   default     = ""
 }

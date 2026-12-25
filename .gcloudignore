@@ -1,6 +1,5 @@
 .git
 .gitignore
-.ast-graph
 .env
 .venv
 venv
@@ -16,3 +15,7 @@ build
 web/node_modules
 web/dist
 web/.vite
+landing/
+docs/
+benchmarks/results/
+**/node_modules
