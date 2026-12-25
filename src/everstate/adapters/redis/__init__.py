@@ -8,11 +8,11 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Mapping, Sequence
 
-from everstate.domain import Conflict, Event
+from everstate.domain import Event
 
 from .client import Keys, shared_client, tenant_tag
 from .index import RedisVectorIndex, build_index
-from .store import TX_RETRIES, RedisMemoryStore, WatchError, build_store, ping
+from .store import RedisMemoryStore, build_store, optimistic, ping
 
 
 class RedisCache:
@@ -139,22 +139,20 @@ class RedisDirectory:
     async def update(self, tenant_id: str, kind: str, ident: str,
                      fn: Callable[[dict[str, Any] | None], Mapping[str, Any] | None]) -> dict[str, Any] | None:
         key = self._key(tenant_id, kind)
-        for _ in range(TX_RETRIES):
-            async with self._r.pipeline(transaction=True) as pipe:
-                try:
-                    await pipe.watch(key)
-                    raw = await pipe.hget(key, ident)
-                    new = fn(json.loads(raw) if raw else None)
-                    pipe.multi()
-                    if new is None:
-                        pipe.hdel(key, ident)
-                    else:
-                        pipe.hset(key, ident, json.dumps(dict(new), separators=(",", ":")))
-                    await pipe.execute()
-                    return dict(new) if new is not None else None
-                except WatchError:
-                    continue
-        raise Conflict(f"directory update of {kind}/{ident} kept losing races")
+
+        async def attempt(pipe: Any) -> dict[str, Any] | None:
+            await pipe.watch(key)
+            raw = await pipe.hget(key, ident)
+            new = fn(json.loads(raw) if raw else None)
+            pipe.multi()
+            if new is None:
+                pipe.hdel(key, ident)
+            else:
+                pipe.hset(key, ident, json.dumps(dict(new), separators=(",", ":")))
+            await pipe.execute()
+            return dict(new) if new is not None else None
+
+        return await optimistic(self._r, attempt, what=f"directory update of {kind}/{ident}")
 
     async def delete(self, tenant_id: str, kind: str, ident: str) -> bool:
         return bool(await self._r.hdel(self._key(tenant_id, kind), ident))

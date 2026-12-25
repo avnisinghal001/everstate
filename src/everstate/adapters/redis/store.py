@@ -1,4 +1,4 @@
-"""Redis as the memory system of record (or as the hot serving replica of one).
+"""Redis as the memory system of record (the `redis` profile).
 
 Layout per tenant (all keys share the `{tenant}` hash tag):
     es:m:{t}:<id>    HASH  doc=<json>, t, s, k, st, u   (+ vec when the Query Engine index is colocated)
@@ -7,9 +7,9 @@ Layout per tenant (all keys share the `{tenant}` hash tag):
     es:a:{t}:<s>:<key> SET ACTIVE ids for one (scope, key) (what versioned writes WATCH)
 Session-scope memories get PEXPIREAT so working memory evaporates on its own.
 
-Atomicity: write_versioned and update_many use optimistic transactions (WATCH the
-by-key set and the rows read, then MULTI/EXEC; retry on WatchError). Every key of a
-tenant shares the `{tenant}` hash tag, so the transaction is single-slot in cluster mode.
+Atomicity: write_versioned and update_many run through `optimistic()`: WATCH the active set
+and the rows read, then MULTI/EXEC, retrying on WatchError. Every key of a tenant shares the
+`{tenant}` hash tag, so the transaction is single-slot in cluster mode.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import asyncio
 import json
 import logging
 import random
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeVar
 
 from everstate.domain import (
     Conflict, Memory, MemoryKind, MemoryStatus, Scope, VersionedWrite, plan_versioned_write,
@@ -36,6 +36,7 @@ log = logging.getLogger("everstate.redis.store")
 _SCAN_BATCH = 200
 _SCAN_CAP = 5_000
 TX_RETRIES = 50   # optimistic-transaction attempts before giving up with Conflict
+T = TypeVar("T")
 
 
 class RedisMemoryStore:
@@ -112,52 +113,46 @@ class RedisMemoryStore:
     async def write_versioned(self, memory: Memory, *, expect: MemoryStatus | None = None) -> VersionedWrite:
         t = memory.tenant_id
         active_key = self._k.active(t, memory.scope.key, memory.key)
-        for attempt in range(TX_RETRIES):
-            async with self._r.pipeline(transaction=True) as pipe:
-                try:
-                    await pipe.watch(active_key, self._k.memory(t, memory.id))
-                    ids = [i.decode() for i in await pipe.smembers(active_key)]
-                    if ids:
-                        await pipe.watch(*[self._k.memory(t, i) for i in ids])
-                    rows = await self._read_watched(pipe, t, list(dict.fromkeys([*ids, memory.id])))
-                    current = rows.get(memory.id)
-                    active = [m for i, m in rows.items() if i in ids
-                              and m.scope == memory.scope and m.key == memory.key and m.status is MemoryStatus.ACTIVE]
-                    outcome, writes = plan_versioned_write(memory, active, current, expect)
-                    pipe.multi()
-                    for m in writes:
-                        self._write(pipe, m)
-                    await pipe.execute()
-                    return outcome
-                except WatchError:
-                    await asyncio.sleep(random.uniform(0, 0.002 * (attempt + 1)))   # de-synchronise losers
-                    continue
-        raise Conflict(f"write_versioned for key {memory.key!r} kept losing races; retry later")
+
+        async def attempt(pipe: Any) -> VersionedWrite:
+            await pipe.watch(active_key, self._k.memory(t, memory.id))
+            ids = [i.decode() for i in await pipe.smembers(active_key)]
+            if ids:
+                await pipe.watch(*[self._k.memory(t, i) for i in ids])
+            rows = await self._read_watched(pipe, t, list(dict.fromkeys([*ids, memory.id])))
+            active = [m for i, m in rows.items() if i in ids
+                      and m.scope == memory.scope and m.key == memory.key and m.status is MemoryStatus.ACTIVE]
+            outcome, writes = plan_versioned_write(memory, active, rows.get(memory.id), expect)
+            pipe.multi()
+            for m in writes:
+                self._write(pipe, m)
+            await pipe.execute()
+            return outcome
+
+        return await optimistic(self._r, attempt, what=f"write_versioned for key {memory.key!r}")
 
     async def update_many(self, tenant_id: str, ids: Sequence[str],
                           fn: Callable[[Memory], Memory | None]) -> list[Memory]:
         ids = list(dict.fromkeys(ids))
         if not ids:
             return []
-        for _ in range(TX_RETRIES):
-            async with self._r.pipeline(transaction=True) as pipe:
-                try:
-                    await pipe.watch(*[self._k.memory(tenant_id, i) for i in ids])
-                    rows = await self._read_watched(pipe, tenant_id, ids)
-                    changed = []
-                    for i in ids:
-                        if i in rows and (new := fn(rows[i])) is not None:
-                            if new.id != i or new.tenant_id != tenant_id:
-                                raise ValueError("update_many must not change id or tenant")
-                            changed.append(new)
-                    pipe.multi()
-                    for m in changed:
-                        self._write(pipe, m)
-                    await pipe.execute()
-                    return changed
-                except WatchError:
-                    continue
-        raise Conflict("update_many kept losing races; retry later")
+
+        async def attempt(pipe: Any) -> list[Memory]:
+            await pipe.watch(*[self._k.memory(tenant_id, i) for i in ids])
+            rows = await self._read_watched(pipe, tenant_id, ids)
+            changed = []
+            for i in ids:
+                if i in rows and (new := fn(rows[i])) is not None:
+                    if new.id != i or new.tenant_id != tenant_id:
+                        raise ValueError("update_many must not change id or tenant")
+                    changed.append(new)
+            pipe.multi()
+            for m in changed:
+                self._write(pipe, m)
+            await pipe.execute()
+            return changed
+
+        return await optimistic(self._r, attempt, what="update_many")
 
     async def find(
         self,
@@ -217,6 +212,22 @@ class RedisMemoryStore:
 
     async def health(self) -> Mapping[str, Any]:
         return {**await ping(self._r), "atomic": "watch/multi"}
+
+
+async def optimistic(client: Any, attempt: Callable[[Any], Awaitable[T]], *, what: str) -> T:
+    """Run `attempt(pipe)` as a Redis optimistic transaction and retry it when a watched key changes.
+
+    `attempt` WATCHes keys and reads them in immediate mode, then calls `pipe.multi()`, queues its
+    writes and executes. EXEC fails with WatchError if anything watched changed meanwhile; the
+    attempt is then rerun after a short jittered pause (to de-synchronise competing writers).
+    """
+    for n in range(TX_RETRIES):
+        async with client.pipeline(transaction=True) as pipe:
+            try:
+                return await attempt(pipe)
+            except WatchError:
+                await asyncio.sleep(random.uniform(0, 0.002 * (n + 1)))
+    raise Conflict(f"{what} kept losing races; retry later")
 
 
 async def ping(client: Any) -> dict[str, Any]:

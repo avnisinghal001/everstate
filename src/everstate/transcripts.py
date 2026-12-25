@@ -55,35 +55,27 @@ def _from_items(items: list[Any]) -> list[Turn]:
     return turns
 
 
-def parse(content: str, fmt: Format = "auto") -> tuple[list[Turn], str]:
-    """Return (turns, detected format). Raises ValueError for empty or malformed explicit formats."""
-    content = (content or "").strip()
-    if not content:
-        raise ValueError("transcript is empty")
-    if fmt in ("auto", "json"):
-        try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError:
-            if fmt == "json":
-                raise ValueError("content is not valid JSON") from None
-        else:
-            if isinstance(parsed, dict):
-                items = next((parsed[k] for k in _LIST_KEYS if isinstance(parsed.get(k), list)), [parsed])
-            elif isinstance(parsed, list):
-                items = parsed
-            else:
-                items = [parsed]
-            return _from_items(items)[:MAX_TURNS], "json"
-    if fmt in ("auto", "jsonl"):
-        lines = [ln for ln in content.splitlines() if ln.strip()]
-        try:
-            items = [json.loads(ln) for ln in lines]
-        except json.JSONDecodeError:
-            if fmt == "jsonl":
-                raise ValueError("content is not valid JSONL") from None
-        else:
-            return _from_items(items)[:MAX_TURNS], "jsonl"
-    turns = []
+def _json_items(content: str) -> list[Any] | None:
+    """Turns from one JSON document (a list, or an object holding a list), or None if not JSON."""
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, dict):
+        return next((parsed[k] for k in _LIST_KEYS if isinstance(parsed.get(k), list)), [parsed])
+    return parsed if isinstance(parsed, list) else [parsed]
+
+
+def _jsonl_items(content: str) -> list[Any] | None:
+    try:
+        return [json.loads(ln) for ln in content.splitlines() if ln.strip()]
+    except json.JSONDecodeError:
+        return None
+
+
+def _text_turns(content: str) -> list[Turn]:
+    """`user:` / `assistant:` prefixed lines; unprefixed lines continue the previous turn."""
+    turns: list[Turn] = []
     for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line:
@@ -94,7 +86,24 @@ def parse(content: str, fmt: Format = "auto") -> tuple[list[Turn], str]:
         elif low.startswith(_AGENT_PREFIXES):
             turns.append(Turn("assistant", line.split(":", 1)[1].strip()))
         elif turns:
-            turns[-1] = Turn(turns[-1].role, f"{turns[-1].text}\n{line}")   # continuation line
+            turns[-1] = Turn(turns[-1].role, f"{turns[-1].text}\n{line}")
         else:
             turns.append(Turn("user", line))
-    return [t for t in turns if t.text][:MAX_TURNS], "text"
+    return [t for t in turns if t.text]
+
+
+def parse(content: str, fmt: Format = "auto") -> tuple[list[Turn], str]:
+    """Return (turns, detected format). `auto` tries JSON, then JSONL, then plain text.
+    Raises ValueError for empty content or content that is not the explicitly requested format."""
+    content = (content or "").strip()
+    if not content:
+        raise ValueError("transcript is empty")
+    for name, reader in (("json", _json_items), ("jsonl", _jsonl_items)):
+        if fmt not in ("auto", name):
+            continue
+        items = reader(content)
+        if items is not None:
+            return _from_items(items)[:MAX_TURNS], name
+        if fmt == name:
+            raise ValueError(f"content is not valid {name.upper()}")
+    return _text_turns(content)[:MAX_TURNS], "text"
