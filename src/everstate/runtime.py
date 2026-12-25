@@ -9,11 +9,10 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from everstate.config import Settings
-from everstate.ports import LLM, Cache, Directory, Embedder, EventLog, MemoryStore, Researcher, VectorIndex
+from everstate.ports import LLM, PORT_NAMES, Cache, Directory, Embedder, EventLog, MemoryStore, Researcher, VectorIndex
 from everstate.registry import BuildContext
 
 log = logging.getLogger("everstate.runtime")
-COMPONENTS = ("embedder", "llm", "store", "index", "cache", "events", "directory", "researcher")
 
 
 @dataclass
@@ -65,7 +64,7 @@ class Runtime:
 
     async def health(self) -> Mapping[str, Any]:
         out: dict[str, Any] = {"config": self.settings.describe()}
-        for name in COMPONENTS:
+        for name in PORT_NAMES:
             component = getattr(self, name)
             probe = getattr(component, "health", None)
             try:

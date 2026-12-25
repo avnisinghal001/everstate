@@ -12,7 +12,10 @@ import pytest
 
 from everstate import Settings
 from everstate.domain import AdapterUnavailable, ConfigurationError
-from everstate.registry import BuildContext, Registry, registry
+from everstate.config import EPHEMERAL, PROFILE_DEFAULTS
+from everstate.ports import PORT_NAMES
+from everstate.registry import PORTS, BuildContext, Registry, registry
+from everstate.runtime import Runtime
 
 PKG = pathlib.Path(__file__).resolve().parents[2] / "src" / "everstate"
 FORBIDDEN = ("google", "redis", "httpx", "fastapi", "starlette", "firebase", "openai", "mcp", "uvicorn")
@@ -81,7 +84,7 @@ def test_hashing_embedder_is_stable_across_processes():
 def test_profiles_resolve_every_port():
     for profile in ("local", "redis", "gcp"):
         s = Settings(profile=profile)
-        assert all(s.describe()[p] for p in ("store", "index", "cache", "events", "directory", "embedder", "llm"))
+        assert all(s.describe()[p] for p in PORT_NAMES)
     assert Settings(profile="gcp").ephemeral_ports() == {}
     assert set(Settings(profile="local").ephemeral_ports()) == {
         "store", "index", "cache", "events", "directory", "embedder", "llm"}
@@ -149,3 +152,18 @@ def test_serve_refuses_ephemeral_profile_on_cloud_run(monkeypatch, capsys):
     monkeypatch.delenv("EVERSTATE_PROFILE", raising=False)
     assert main(["serve", "--port", "0"]) == 2
     assert "refusing to start on Cloud Run" in capsys.readouterr().err
+
+
+def test_port_names_have_one_source_of_truth():
+    """Settings, profiles, registry and runtime all derive from everstate.ports.PORT_NAMES."""
+    assert PORT_NAMES == ("store", "index", "cache", "events", "directory", "embedder", "llm", "researcher")
+    assert list(Settings().describe()) == ["profile", *PORT_NAMES]      # user-visible order is unchanged
+    assert PORTS is PORT_NAMES
+    assert all(set(defaults) == set(PORT_NAMES) for defaults in PROFILE_DEFAULTS.values())
+    assert set(EPHEMERAL) <= set(PORT_NAMES)
+    assert set(PORT_NAMES) <= set(Settings.model_fields)
+    assert set(PORT_NAMES) <= set(Runtime.__dataclass_fields__)
+    for defaults in PROFILE_DEFAULTS.values():                           # every default adapter is registered
+        assert all(name in registry.names(port) for port, name in defaults.items())
+    with pytest.raises(ConfigurationError, match="expected one of"):
+        registry.build("not-a-port", "x", Settings(), BuildContext())

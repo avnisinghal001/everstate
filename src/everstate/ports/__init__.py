@@ -15,6 +15,10 @@ from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from everstate.domain import Event, Hit, Memory, MemoryKind, MemoryStatus, Scope, Vector, VersionedWrite
 
+# The configurable ports, in the order configuration is shown (Settings.describe, /api/v2/describe,
+# the dashboard's System page). The single source of truth for settings, registry and runtime.
+PORT_NAMES: tuple[str, ...] = ("store", "index", "cache", "events", "directory", "embedder", "llm", "researcher")
+
 
 # --------------------------------------------------------------------------- lifecycle
 @runtime_checkable
@@ -228,6 +232,6 @@ class Directory(Protocol):
 
 
 __all__ = [
-    "Cache", "Component", "Directory", "EmbedTask", "Embedder", "EventLog", "Finding", "IndexEntry", "LLM", "LLMRequest",
+    "PORT_NAMES", "Cache", "Component", "Directory", "EmbedTask", "Embedder", "EventLog", "Finding", "IndexEntry", "LLM", "LLMRequest",
     "LLMResponse", "MemoryStore", "Message", "Researcher", "VectorIndex",
 ]

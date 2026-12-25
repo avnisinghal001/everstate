@@ -18,10 +18,11 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from everstate.domain import AdapterUnavailable, ConfigurationError
+from everstate.ports import PORT_NAMES
 
 Factory = Callable[["Settings", "BuildContext"], Any]  # noqa: F821 - forward refs for docs
 
-PORTS = ("embedder", "llm", "store", "index", "cache", "events", "directory", "researcher")
+PORTS = PORT_NAMES   # kept as a name for adapter authors; same tuple as everstate.ports.PORT_NAMES
 
 
 @dataclass

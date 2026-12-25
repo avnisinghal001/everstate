@@ -24,9 +24,9 @@ from typing import Any, Literal, Mapping
 from pydantic import BaseModel, Field
 
 from everstate.domain import ConfigurationError
+from everstate.ports import PORT_NAMES
 
 Profile = Literal["local", "redis", "gcp"]
-PORT_NAMES = ("store", "index", "cache", "events", "directory", "embedder", "llm", "researcher")
 
 PROFILE_DEFAULTS: dict[str, dict[str, str]] = {
     "local": {"store": "memory", "index": "memory", "cache": "memory", "events": "memory", "directory": "memory",
