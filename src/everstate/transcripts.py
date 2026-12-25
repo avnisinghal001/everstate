@@ -84,8 +84,8 @@ def parse(content: str, fmt: Format = "auto") -> tuple[list[Turn], str]:
         else:
             return _from_items(items)[:MAX_TURNS], "jsonl"
     turns = []
-    for line in content.splitlines():
-        line = line.strip()
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
         if not line:
             continue
         low = line.lower()

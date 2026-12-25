@@ -35,7 +35,6 @@ resource "google_cloud_run_v2_service" "ui_service" {
           EVERSTATE_ORG_DOMAINS        = var.org_domains
           EVERSTATE_ADMINS             = var.admins
           GOOGLE_CLOUD_PROJECT         = var.project_id
-          GOOGLE_CLOUD_REGION          = var.region
           SPANNER_INSTANCE             = var.spanner_instance_id
           SPANNER_DATABASE             = var.spanner_database_id
           AUTH_ALLOWED_EMAILS          = var.allowed_email_domains

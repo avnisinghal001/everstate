@@ -30,7 +30,6 @@ def _scope_tags(scope_keys: Sequence[str]) -> str:
 
 class _QueryEngine:
     name = "query_engine"
-    colocated_with_store = True
 
     def __init__(self, r: Any, keys: Keys, dims: int, rs: Any) -> None:
         self._r, self._k, self._dims, self._rs = r, keys, dims, rs
@@ -109,7 +108,6 @@ class _QueryEngine:
 
 class _VectorSets:
     name = "vectorset"
-    colocated_with_store = False
 
     def __init__(self, r: Any, keys: Keys, dims: int, rs: Any) -> None:
         self._r, self._k, self._dims, self._rs = r, keys, dims, rs

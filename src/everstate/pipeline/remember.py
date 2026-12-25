@@ -141,9 +141,10 @@ class Index:
         for m in s.superseded:
             stale.setdefault(m.tenant_id, []).append(m.id)
         for tenant, entries in by_tenant.items():
-            await self._attempt(s, tenant, "upsert", lambda: idx.upsert(tenant, entries), [e.memory_id for e in entries])
+            await self._attempt(s, tenant, "upsert", lambda t=tenant, e=entries: idx.upsert(t, e),
+                                [e.memory_id for e in entries])
         for tenant, ids in stale.items():
-            await self._attempt(s, tenant, "delete", lambda: idx.delete(tenant, ids), ids)
+            await self._attempt(s, tenant, "delete", lambda t=tenant, i=ids: idx.delete(t, i), ids)
         return s
 
     @staticmethod

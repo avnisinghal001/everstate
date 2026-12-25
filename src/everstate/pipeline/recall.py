@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
 
 from everstate.domain import (
     Hit, Memory, MemoryKind, MemoryStatus, RecallQuery, ScopeLevel, ScoredMemory, Suppressed,
@@ -158,6 +157,3 @@ class TopK:
 def build_recall_pipeline() -> Pipeline[RecallState]:
     return Pipeline("recall", EmbedQuery(), VectorSearch(), Hydrate(), Score(), Arbitrate(), TopK())
 
-
-def explain(state: RecallState) -> dict[str, Any]:
-    return {"stages_ms": dict(state.trace), "candidates": len(state.hits), "hydrated": len(state.memories)}

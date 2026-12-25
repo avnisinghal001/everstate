@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover - redis is a core dependency
 log = logging.getLogger("everstate.redis.store")
 _SCAN_BATCH = 200
 _SCAN_CAP = 5_000
-_TX_RETRIES = 50
+TX_RETRIES = 50   # optimistic-transaction attempts before giving up with Conflict
 
 
 class RedisMemoryStore:
@@ -112,7 +112,7 @@ class RedisMemoryStore:
     async def write_versioned(self, memory: Memory, *, expect: MemoryStatus | None = None) -> VersionedWrite:
         t = memory.tenant_id
         active_key = self._k.active(t, memory.scope.key, memory.key)
-        for attempt in range(_TX_RETRIES):
+        for attempt in range(TX_RETRIES):
             async with self._r.pipeline(transaction=True) as pipe:
                 try:
                     await pipe.watch(active_key, self._k.memory(t, memory.id))
@@ -139,7 +139,7 @@ class RedisMemoryStore:
         ids = list(dict.fromkeys(ids))
         if not ids:
             return []
-        for _ in range(_TX_RETRIES):
+        for _ in range(TX_RETRIES):
             async with self._r.pipeline(transaction=True) as pipe:
                 try:
                     await pipe.watch(*[self._k.memory(tenant_id, i) for i in ids])
@@ -216,10 +216,15 @@ class RedisMemoryStore:
         return sum(int(r) for r in results[: len(ids)])
 
     async def health(self) -> Mapping[str, Any]:
-        try:
-            return {"ok": bool(await self._r.ping()), "backend": "redis", "atomic": "watch/multi"}
-        except Exception as exc:  # pragma: no cover - network
-            return {"ok": False, "backend": "redis", "error": str(exc)}
+        return {**await ping(self._r), "atomic": "watch/multi"}
+
+
+async def ping(client: Any) -> dict[str, Any]:
+    """Health probe shared by every Redis adapter."""
+    try:
+        return {"ok": bool(await client.ping()), "backend": "redis"}
+    except Exception as exc:  # pragma: no cover - network
+        return {"ok": False, "backend": "redis", "error": str(exc)}
 
 
 def build_store(settings: Any, ctx: Any) -> RedisMemoryStore:

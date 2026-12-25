@@ -365,11 +365,6 @@ def lookup_firebase_account_state(uid: str) -> Optional[AccountState]:
     return state
 
 
-def clear_account_state_cache() -> None:
-    with _account_cache_lock:
-        _account_cache.clear()
-
-
 def create_firebase_session_cookie(id_token: str, valid_duration_seconds: int = SESSION_TTL_SECONDS) -> str:
     """Mint a Google-signed Firebase session cookie from a freshly verified ID token."""
     resp = _identity_toolkit_post(":createSessionCookie", {"idToken": id_token, "validDuration": str(valid_duration_seconds)})

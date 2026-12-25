@@ -170,7 +170,7 @@ class ResilientEmbedder:
         out: list[list[float]] = []
         for start in range(0, len(texts), self._batch):
             chunk = list(texts[start:start + self._batch])
-            out += await call_with_retries(lambda: self.inner.embed(chunk, task=task), timeout=self._timeout,
+            out += await call_with_retries(lambda c=chunk: self.inner.embed(c, task=task), timeout=self._timeout,
                                            retries=self._retries, what=f"embed[{self.model_id}]")
         return out
 

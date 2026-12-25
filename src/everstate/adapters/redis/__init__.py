@@ -12,9 +12,7 @@ from everstate.domain import Conflict, Event
 
 from .client import Keys, shared_client, tenant_tag
 from .index import RedisVectorIndex, build_index
-from .store import RedisMemoryStore, WatchError, build_store
-
-_TX_RETRIES = 50
+from .store import TX_RETRIES, RedisMemoryStore, WatchError, build_store, ping
 
 
 class RedisCache:
@@ -48,10 +46,7 @@ class RedisCache:
         return int(await self._r.incr(self._k.cache(key)))
 
     async def health(self) -> Mapping[str, Any]:
-        try:
-            return {"ok": bool(await self._r.ping()), "backend": "redis"}
-        except Exception as exc:  # pragma: no cover - network
-            return {"ok": False, "backend": "redis", "error": str(exc)}
+        return await ping(self._r)
 
 
 class RedisEventLog:
@@ -117,10 +112,7 @@ class RedisEventLog:
         return int(await self._r.xdel(self._k.stream(tenant_id), *stream_ids))
 
     async def health(self) -> Mapping[str, Any]:
-        try:
-            return {"ok": bool(await self._r.ping()), "backend": "redis"}
-        except Exception as exc:  # pragma: no cover - network
-            return {"ok": False, "backend": "redis", "error": str(exc)}
+        return await ping(self._r)
 
 
 class RedisDirectory:
@@ -147,7 +139,7 @@ class RedisDirectory:
     async def update(self, tenant_id: str, kind: str, ident: str,
                      fn: Callable[[dict[str, Any] | None], Mapping[str, Any] | None]) -> dict[str, Any] | None:
         key = self._key(tenant_id, kind)
-        for _ in range(_TX_RETRIES):
+        for _ in range(TX_RETRIES):
             async with self._r.pipeline(transaction=True) as pipe:
                 try:
                     await pipe.watch(key)
@@ -168,10 +160,7 @@ class RedisDirectory:
         return bool(await self._r.hdel(self._key(tenant_id, kind), ident))
 
     async def health(self) -> Mapping[str, Any]:
-        try:
-            return {"ok": bool(await self._r.ping()), "backend": "redis"}
-        except Exception as exc:  # pragma: no cover - network
-            return {"ok": False, "backend": "redis", "error": str(exc)}
+        return await ping(self._r)
 
 
 def build_cache(settings: Any, ctx: Any) -> RedisCache:

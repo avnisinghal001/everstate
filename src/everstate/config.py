@@ -83,7 +83,6 @@ class RedisSettings(BaseModel):
 class GoogleSettings(BaseModel):
     project: str | None = None
     location: str = "global"            # Gemini / embeddings endpoint location
-    region: str = "us-central1"
     spanner_instance: str = "everstate-spanner"
     spanner_database: str = "everstate_memory"
     spanner_table: str = "EverstateMemories"
@@ -212,7 +211,7 @@ class Settings(BaseModel):
             redis=RedisSettings(**section(RedisSettings, "REDIS_")),
             google=GoogleSettings(**section(
                 GoogleSettings, "GOOGLE_",
-                {"project": "GOOGLE_CLOUD_PROJECT", "region": "GOOGLE_CLOUD_REGION",
+                {"project": "GOOGLE_CLOUD_PROJECT",
                  "spanner_instance": "SPANNER_INSTANCE", "spanner_database": "SPANNER_DATABASE"},
             )),
             vectordb=VectorDBSettings(**section(

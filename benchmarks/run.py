@@ -28,7 +28,6 @@ import math
 import os
 import pathlib
 import platform
-import statistics
 import time
 import uuid
 from typing import Any
@@ -127,7 +126,7 @@ async def latency(es: Everstate, rounds: int) -> dict[str, Any]:
 async def precedence(es: Everstate) -> dict[str, Any]:
     await es.remember(TENANT, ACTOR, scope=ORG, key="tone", kind=MemoryKind.PREFERENCE, content=ORG_TONE)
     correct = 0
-    for key, g_scope, g_text, p_scope, p_text, query, expected in PRECEDENCE:
+    for key, g_scope, g_text, _p_scope, p_text, query, expected in PRECEDENCE:
         if g_text:
             await es.remember(TENANT, ACTOR, scope=ORG if g_scope == "org" else TEAM, key=key,
                               kind=MemoryKind.GUARDRAIL, content=g_text)
