@@ -1,11 +1,10 @@
 import { useState } from "react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorMessage } from "../../lib/api";
 import { useResource } from "../../lib/hooks";
 import { useToast, useWorkspace } from "../../app/Providers";
 import { Button, Field, Input, Spinner, Tag } from "../../components/ui";
 import { EmptyPanel, ErrorNote, type PanelProps } from "../shared";
 
-const message = (cause: unknown) => (cause instanceof ApiError || cause instanceof Error ? cause.message : String(cause));
 
 /** Teams (members + admins) and agents (owner): the facts that decide who may read and write shared scopes. */
 export function DirectoryPanel({ onChange }: PanelProps) {
@@ -26,7 +25,7 @@ export function DirectoryPanel({ onChange }: PanelProps) {
       await Promise.all([teams.refresh(), agents.refresh(), refreshMe()]);
       onChange?.();
     } catch (cause) {
-      toast("error", "Request failed", message(cause));
+      toast("error", "Request failed", errorMessage(cause));
     } finally {
       setBusy(null);
     }

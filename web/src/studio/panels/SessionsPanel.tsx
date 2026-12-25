@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorMessage } from "../../lib/api";
 import { useResource } from "../../lib/hooks";
 import { useToast, useWorkspace } from "../../app/Providers";
 import { cn, formatDate, timeAgo, truncate } from "../../lib/utils";
@@ -8,7 +8,6 @@ import { Button, ConfirmDialog, Input, Spinner, Tag } from "../../components/ui"
 import { EmptyPanel, ErrorNote, MemoryCard, type PanelProps } from "../shared";
 import type { ConsolidationResult } from "../../lib/types";
 
-const message = (cause: unknown) => (cause instanceof ApiError || cause instanceof Error ? cause.message : String(cause));
 
 export function SessionsPanel({ onChange }: PanelProps) {
   const { toast } = useToast();
@@ -38,7 +37,7 @@ export function SessionsPanel({ onChange }: PanelProps) {
       await resource.refresh();
       onChange?.();
     } catch (cause) {
-      toast("error", "Consolidation failed", message(cause));
+      toast("error", "Consolidation failed", errorMessage(cause));
     } finally {
       setBusy(null);
     }
@@ -55,7 +54,7 @@ export function SessionsPanel({ onChange }: PanelProps) {
       setResult(null);
       await resource.refresh();
     } catch (cause) {
-      toast("error", "Delete failed", message(cause));
+      toast("error", "Delete failed", errorMessage(cause));
     } finally {
       setBusy(null);
     }

@@ -1,12 +1,11 @@
 import { useState } from "react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorMessage } from "../../lib/api";
 import { useResource } from "../../lib/hooks";
 import { useToast } from "../../app/Providers";
 import { copyText, formatDate } from "../../lib/utils";
 import { Banner, Button, CodeBlock, Field, Input, Spinner } from "../../components/ui";
 import { EmptyPanel, ErrorNote, type PanelProps } from "../shared";
 
-const message = (cause: unknown) => (cause instanceof ApiError || cause instanceof Error ? cause.message : String(cause));
 
 /** Personal API keys for agents (MCP, SDK, scripts). A key acts as you, with your permissions. */
 export function AccessPanel(_: PanelProps) {
@@ -25,7 +24,7 @@ export function AccessPanel(_: PanelProps) {
       setName("");
       await keys.refresh();
     } catch (cause) {
-      toast("error", "Could not create a key", message(cause));
+      toast("error", "Could not create a key", errorMessage(cause));
     } finally {
       setBusy(null);
     }
@@ -38,7 +37,7 @@ export function AccessPanel(_: PanelProps) {
       toast("success", "Key revoked");
       await keys.refresh();
     } catch (cause) {
-      toast("error", "Revoke failed", message(cause));
+      toast("error", "Revoke failed", errorMessage(cause));
     } finally {
       setBusy(null);
     }

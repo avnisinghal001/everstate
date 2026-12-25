@@ -1,11 +1,10 @@
 import { useState } from "react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorMessage } from "../../lib/api";
 import { useResource } from "../../lib/hooks";
 import { useToast } from "../../app/Providers";
 import { Banner, Button, Input, Spinner, Tag } from "../../components/ui";
 import { EmptyPanel, ErrorNote, MemoryCard, type PanelProps } from "../shared";
 
-const message = (cause: unknown) => (cause instanceof ApiError || cause instanceof Error ? cause.message : String(cause));
 
 /** Pending proposals: approve makes them recallable (superseding older versions); reject closes them. */
 export function ReviewQueue({ onChange }: PanelProps) {
@@ -29,7 +28,7 @@ export function ReviewQueue({ onChange }: PanelProps) {
       await resource.refresh();
       onChange?.();
     } catch (cause) {
-      toast("error", approve ? "Approve failed" : "Reject failed", message(cause));
+      toast("error", approve ? "Approve failed" : "Reject failed", errorMessage(cause));
       await resource.refresh();
     } finally {
       setBusy(null);

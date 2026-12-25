@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { api, ApiError } from "../lib/api";
+import { api, errorMessage } from "../lib/api";
 import { useResource } from "../lib/hooks";
 import { useToast, useWorkspace } from "../app/Providers";
 import { cn, formatNumber, timeAgo, truncate } from "../lib/utils";
@@ -33,7 +33,6 @@ const STAGES: Array<{ value: Stage; label: string; icon: "message" | "activity" 
   { value: "recall", label: "Recall", icon: "search", copy: "Ask what Everstate remembers, with the full trace" },
 ];
 
-const message = (cause: unknown) => (cause instanceof ApiError || cause instanceof Error ? cause.message : String(cause));
 
 function MessageList({ messages, loading }: { messages: ChatMessage[]; loading: boolean }) {
   const endRef = useRef<HTMLDivElement>(null);
@@ -110,7 +109,7 @@ function CaptureStage({ onCaptured }: { onCaptured: () => void }) {
       ]);
       onCaptured();
     } catch (cause) {
-      setMessages((prev) => [...prev, { id: `e-${Date.now()}`, role: "system", text: message(cause), meta: "Error", at: Date.now() }]);
+      setMessages((prev) => [...prev, { id: `e-${Date.now()}`, role: "system", text: errorMessage(cause), meta: "Error", at: Date.now() }]);
     } finally {
       setThinking(false);
     }
@@ -128,7 +127,7 @@ function CaptureStage({ onCaptured }: { onCaptured: () => void }) {
       setUploadText("");
       onCaptured();
     } catch (cause) {
-      toast("error", "Import failed", message(cause));
+      toast("error", "Import failed", errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -339,7 +338,7 @@ function ExtractStage({ onReview, onDone }: { onReview: () => void; onDone: () =
       toast("success", "Consolidation finished", `${data.proposals.length} proposals · ${data.rejected.length} rejected · ${data.stats.events} new turns`);
       void sessions.refresh();
     } catch (cause) {
-      toast("error", "Consolidation failed", message(cause));
+      toast("error", "Consolidation failed", errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -434,7 +433,7 @@ function RecallStage() {
     try {
       setResult(await api.recall({ query: q, k: 8, session_id: includeSession ? sessionId : null }));
     } catch (cause) {
-      toast("error", "Recall failed", message(cause));
+      toast("error", "Recall failed", errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -445,7 +444,7 @@ function RecallStage() {
       await api.memories.feedback([id], helpful);
       toast("success", helpful ? "Marked helpful" : "Marked unhelpful", "Feedback re-weights future recall.");
     } catch (cause) {
-      toast("error", "Feedback failed", message(cause));
+      toast("error", "Feedback failed", errorMessage(cause));
     }
   };
 

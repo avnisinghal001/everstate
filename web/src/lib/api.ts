@@ -17,6 +17,11 @@ import type {
   Team,
 } from "./types";
 
+/** A human-readable message for any thrown value (API errors carry the server's detail). */
+export function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
 export class ApiError extends Error {
   status: number;
   detail: unknown;
@@ -168,4 +173,3 @@ export const api = {
   },
 };
 
-export type Api = typeof api;

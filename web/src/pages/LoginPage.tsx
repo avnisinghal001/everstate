@@ -153,27 +153,27 @@ export function LoginPage() {
 
         <div>
           <h1>
-            Memory that learns while your agents <em>sleep.</em>
+            Memory your agents <em>earn</em>, and you approve.
           </h1>
           <p className="lede">
-            Everstate captures what your agents see and do, consolidates it overnight into reviewable memories, and serves
-            them back in milliseconds — with no model call at recall time.
+            Everstate records what your agents see and do, turns finished sessions into memory proposals that quote your
+            own words, and recalls what you approved, with the reason each memory was chosen.
           </p>
           <div className="login-steps">
             <div className="login-step">
-              <b>01 · Day</b>
+              <b>01 · During the session</b>
               <strong>Capture</strong>
               <span>Chats, tool calls and sessions stream into an activity log.</span>
             </div>
             <div className="login-step">
-              <b>02 · Night</b>
-              <strong>Dream cycle</strong>
-              <span>Gemini distills noise into durable, scoped memories.</span>
+              <b>02 · After the session</b>
+              <strong>Consolidate</strong>
+              <span>A model proposes durable, scoped memories; you review them.</span>
             </div>
             <div className="login-step">
               <b>03 · Always</b>
               <strong>Recall</strong>
-              <span>Vector search answers in under 10 ms.</span>
+              <span>Ranked, scope-aware results with a full explanation.</span>
             </div>
           </div>
         </div>

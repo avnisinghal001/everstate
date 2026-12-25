@@ -411,10 +411,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <div className="sidebar-spacer" />
 
         <div className="sidebar-card">
-          <div className="row-between">
-            <span className="sidebar-card-title">Dream cycle</span>
-            <TagDot />
-          </div>
+          <span className="sidebar-card-title">Consolidation</span>
           <p className="sidebar-card-copy">
             Consolidate your sessions into grounded memory proposals, then review them before agents can use them.
           </p>
@@ -477,15 +474,6 @@ export function AppShell({ children }: { children: ReactNode }) {
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
       <IdentityDialog open={scopeOpen} onClose={() => setScopeOpen(false)} />
     </div>
-  );
-}
-
-function TagDot() {
-  return (
-    <span className="row" style={{ gap: 5, fontSize: "var(--text-caption-2)", color: "var(--fg-muted)" }}>
-      <span className="dot live" />
-      ready
-    </span>
   );
 }
 

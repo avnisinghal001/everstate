@@ -1,11 +1,10 @@
 import { useState } from "react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorMessage } from "../../lib/api";
 import { useResource } from "../../lib/hooks";
 import { useToast, useWorkspace } from "../../app/Providers";
-import { Banner, Button, CodeBlock, Spinner, Tag } from "../../components/ui";
+import { Banner, Button, Spinner, Tag } from "../../components/ui";
 import { DetailRow, ErrorNote, JsonView, type PanelProps } from "../shared";
 
-const message = (cause: unknown) => (cause instanceof ApiError || cause instanceof Error ? cause.message : String(cause));
 
 /** What this deployment actually runs on: adapters, health, pipelines, model ids and recall weights. */
 export function SystemPanel(_: PanelProps) {
@@ -23,7 +22,7 @@ export function SystemPanel(_: PanelProps) {
       const res = await api.admin.reindex();
       toast("success", `Re-indexed ${res.indexed} memories`);
     } catch (cause) {
-      toast("error", "Re-index failed", message(cause));
+      toast("error", "Re-index failed", errorMessage(cause));
     } finally {
       setBusy(false);
     }

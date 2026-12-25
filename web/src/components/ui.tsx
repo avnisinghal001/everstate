@@ -1,10 +1,7 @@
 import {
-  createContext,
-  useContext,
   useEffect,
   useId,
   useRef,
-  useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
@@ -60,16 +57,6 @@ export function Button({
       {children}
       {iconRight ? <Icon name={iconRight} size={size === "sm" ? 14 : 16} /> : null}
     </button>
-  );
-}
-
-export function IconButton({
-  label,
-  icon,
-  ...rest
-}: Omit<ButtonProps, "children" | "icon"> & { label: string; icon: IconName }) {
-  return (
-    <Button {...rest} aria-label={label} title={label} icon={icon} />
   );
 }
 
@@ -143,26 +130,6 @@ export function PageHeader({
       </div>
       {actions ? <div className="page-actions">{actions}</div> : null}
     </header>
-  );
-}
-
-export function SectionHeader({
-  title,
-  copy,
-  actions,
-}: {
-  title: ReactNode;
-  copy?: ReactNode;
-  actions?: ReactNode;
-}) {
-  return (
-    <div className="section-head">
-      <div>
-        <h2 className="section-title">{title}</h2>
-        {copy ? <p className="section-copy">{copy}</p> : null}
-      </div>
-      {actions ? <div className="row">{actions}</div> : null}
-    </div>
   );
 }
 
@@ -398,16 +365,6 @@ export function Spinner({ label = "Loading" }: { label?: string }) {
       <span className="spinner" style={{ width: 15, height: 15 }} />
       <span style={{ fontSize: "var(--text-subhead)" }}>{label}</span>
     </span>
-  );
-}
-
-export function Skeleton({ lines = 3 }: { lines?: number }) {
-  return (
-    <div className="stack" aria-hidden>
-      {Array.from({ length: lines }).map((_, index) => (
-        <div key={index} className="skeleton" style={{ inlineSize: `${88 - index * 12}%` }} />
-      ))}
-    </div>
   );
 }
 

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { api, ApiError } from "../../lib/api";
+import { api, errorMessage } from "../../lib/api";
 import { useResource } from "../../lib/hooks";
 import { useToast, useWorkspace } from "../../app/Providers";
 import { copyText, formatDate, truncate } from "../../lib/utils";
@@ -23,7 +23,6 @@ import { DetailRow, EmptyPanel, ErrorNote, MemoryCard, ScopeTag, statusTone, typ
 const KINDS: MemoryKind[] = ["fact", "preference", "guardrail", "procedure", "episode"];
 const STATUSES = ["active", "proposed", "superseded", "rejected", "all"] as const;
 type Status = (typeof STATUSES)[number];
-const message = (cause: unknown) => (cause instanceof ApiError || cause instanceof Error ? cause.message : String(cause));
 
 interface Draft {
   target: string; // "user:" | "org:" | "team:<id>" | "agent:<id>"
@@ -54,7 +53,7 @@ function MemoryEditor({ open, onClose, initial, onSaved }: { open: boolean; onCl
       onSaved();
       onClose();
     } catch (cause) {
-      toast("error", "Save failed", message(cause));
+      toast("error", "Save failed", errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -110,7 +109,7 @@ function MemoryDetail({ memory, onClose, onChanged, onEdit }: { memory: Memory |
       onChanged();
       onClose();
     } catch (cause) {
-      toast("error", "Delete failed", message(cause));
+      toast("error", "Delete failed", errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -121,7 +120,7 @@ function MemoryDetail({ memory, onClose, onChanged, onEdit }: { memory: Memory |
       toast("success", "Feedback recorded");
       onChanged();
     } catch (cause) {
-      toast("error", "Feedback failed", message(cause));
+      toast("error", "Feedback failed", errorMessage(cause));
     }
   };
 
@@ -215,7 +214,7 @@ export function MemoriesPanel({ onChange }: PanelProps) {
       link.click();
       URL.revokeObjectURL(link.href);
     } catch (cause) {
-      toast("error", "Export failed", message(cause));
+      toast("error", "Export failed", errorMessage(cause));
     }
   };
 
@@ -230,7 +229,7 @@ export function MemoriesPanel({ onChange }: PanelProps) {
       setImportText("");
       await refresh();
     } catch (cause) {
-      toast("error", "Import failed", message(cause));
+      toast("error", "Import failed", errorMessage(cause));
     }
   };
 
