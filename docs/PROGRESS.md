@@ -14,6 +14,7 @@ Plan: `docs/audit/MIGRATION_PLAN.md` (revision 2).
 | 6. Independent review fixes | done | `aafa861` (details under "Review fixes") |
 | 7. Codebase cleanup and maintainability | done | `391dfaf` … `500c854`; see `CLEANUP_REPORT.md` |
 | 7a. Phase 7 review fixes | done | `da6e56a` … `c66b813`; see "Phase 7 review fixes" |
+| 7b. Manual-testing fixes (Redis + Ollama EmbeddingGemma) | done, **uncommitted** (left for the maintainer to commit) | see "Manual-testing fixes" |
 
 (Commit ids are those on `origin/unify/single-engine`; an earlier version of this table listed ids
 from a local history that was rebuilt before pushing.)
@@ -254,6 +255,81 @@ Remaining limitations from this round:
   It also reads only the newest 20,000 events, so for larger histories the counts are lower bounds.
 
 
+## Manual-testing fixes (Redis + Ollama EmbeddingGemma, 26 Dec 2026)
+
+Five issues were found by hand with the `redis` profile, Ollama EmbeddingGemma and the offline LLM.
+
+| # | Issue | Root cause | Fix |
+|---|---|---|---|
+| 1 | Unrelated questions return memories (blood group → pet) | One global cosine floor (`min_similarity = 0.1`) for every embedding model. For EmbeddingGemma it sat below the best match of every unanswerable question; the blood-group question scores 0.164 against the pet memory | Floor calibrated per model family (`config.CALIBRATED_MIN_SIMILARITY`): EmbeddingGemma 0.32, chosen as the Youden-optimal threshold on 48 answerable and 56 unanswerable questions; uncalibrated models keep 0.1; `EVERSTATE_RECALL_MIN_SIMILARITY` overrides; the System page shows the floor and its source |
+| 2 | Cache hits show historical timings and leave validation out of the total | `_from_cache` computed `latency_ms` before `_cache_still_valid` ran, and returned the stored trace of the computation that filled the entry | A hit reports `cache_lookup` + `cache_validate` and a total measured after validation. A computed recall also reports `cache_lookup` and `cache_store`. The dashboard shows "re-validated N memories" for a hit |
+| 3 | 720–3150 ms embedding latency | Measured below: query embedding is 99.6% of a computed recall. EmbeddingGemma ships as BF16, and Ollama's CPU backend in Docker on Apple silicon (`armv8.2`, no BF16 kernels) runs it at 0.7–1.9 s per query; after 5 idle minutes Ollama unloads the model and the next request pays ~1.8 s to reload it. Profiling also exposed a fixed 30 s timeout per chunk of up to 64 texts, which every bulk write above ~30 texts exceeded (32 texts took 30.0 s), so chunks were cancelled and retried while Ollama kept computing | Chunk timeouts grow with chunk size (`vectors.embed_timeout`: configured budget + 2 s per extra text), in both `ResilientEmbedder` and the Ollama HTTP call. `OLLAMA_KEEP_ALIVE=1h` in the compose simulator. Measured the Q8 QAT model as an opt-in (below); default unchanged |
+| 4 | Import UX: no feedback, repeatable submissions, misleading partial results | The whole file went in one request with no busy state. A schema error in one item rejected the file (422), and an infrastructure error mid-way returned 5xx after earlier items were written. Retrying re-queued every proposal, and a retried transcript import duplicated its turns | `MemoryService.import_memories`: items are validated one by one; identical ACTIVE memories or pending proposals count as `unchanged`; an infrastructure error stops the request and is returned in `stopped`. The dashboard sends 25 per request with progress, the button is disabled and the dialog can't close mid-import, failed items stay in the editor. Transcript turns carry the import's content hash and position, so a retry skips stored turns |
+| 5 | System page warns "data is lost on restart" with Redis + offline LLM | `EPHEMERAL` mixed in-memory storage with stand-in models, and one banner described them all as data loss | `NON_DURABLE`, `PROCESS_LOCAL` and `STAND_IN` are reported separately (`describe().non_durable` / `stand_ins`). The Redis store's health probe reports server persistence (AOF / RDB `save`). The page warns about data loss only for in-memory storage or Redis with persistence off, and notes the offline LLM separately. The Cloud Run refusal is unchanged |
+
+**Relevance benchmark** (`python -m benchmarks.run --suites relevance`, results in `benchmarks/results/2026-12-26T140327Z.json`).
+EmbeddingGemma BF16, measured through the engine; identical on in-process and Redis 8.2 (Q8 vector sets):
+
+| Set | Floor | Answer returned | Answer @1 | Unrelated memories per answerable question | Unanswerable questions left empty | Memories per unanswerable question |
+|---|---|---:|---:|---:|---:|---:|
+| 8 profile memories, first-person questions (8 / 16) | 0.1 (before) | 100% | 100% | 6.25 | 0% | 7.19 |
+| | **0.32 (after)** | **100%** | **100%** | **0.25** | **81%** | **0.31** |
+| 40 paraphrase targets among 200 distractors (40 / 40) | 0.1 (before) | 90% | 68% | 7.1 | 0% | 7.7 |
+| | **0.32 (after)** | **78%** | **68%** | **1.62** | **80%** | **0.42** |
+
+Pooled over both sets (raw similarities, 48 answerable / 56 unanswerable): floor 0.1 keeps 100% of answers and empties 2%;
+0.32 keeps 83% and empties 82% (Youden's J 0.655, the maximum; 0.33 ties, so the lower floor was taken). A floor fitted
+on the 40 targets alone generalises to the held-out profile set: 8/8 answers kept, 13/16 unanswerable questions left empty.
+
+Alternatives measured and rejected:
+- **A query-adaptive margin over an empty-document baseline:** AUC 0.79–0.88 against 0.84–0.87 for raw cosine. It is not
+  consistently better, and it adds complexity.
+- **A z-score against the other candidates:** AUC 0.66–0.73.
+- **A cut relative to the top hit:** it removes some noise but costs answers. The gap between the first and second hit is
+  often under 0.01.
+
+**Embedding profile** (through `CachedEmbedder → ResilientEmbedder → Ollama`, redis profile):
+
+| Request | BF16 `embeddinggemma` (default) | Q8 `embeddinggemma:300m-qat-q8_0` |
+|---|---:|---:|
+| Cold (model unloaded) | 2.4 s (quiet machine), 6.8–7.6 s (loaded machine) | 2.0 s |
+| Warm, new query, p50 | 0.8 s (quiet), 1.4–1.8 s (loaded) | 0.20–0.28 s |
+| Cached query embedding (Redis) | 0.5–0.6 ms | 0.6 ms |
+| Recall cache hit, end to end (incl. validation) | 1.5–1.7 ms | 1.7 ms |
+| Everything in a computed recall except the embedding | < 7 ms | < 7 ms |
+
+Measured in the same session, interleaved on the same requests, Q8 is 6.5× faster warm (p50 284 ms vs 1,847 ms) with
+the same recall@1 (28/40 among 240) and AUC 0.882 vs 0.871. Its own Youden floor is 0.34, and the family floor 0.32 is
+within 0.035 J of it.
+
+Batching does not help on this backend: 8 texts in one request took 7.4 s against 5.7 s as 8 single requests.
+So the import keeps one embedding call per memory.
+
+The default model is **not** changed: recall serves only memories embedded with the active model id, there is no
+re-embedding tool yet, and switching would hide every stored memory. Running Ollama natively (Metal GPU) instead of in
+Docker should be much faster still; it was not measured here.
+
+Verification:
+
+| Check | Before (`1859ad0`) | After |
+|---|---|---|
+| Full suite (in-process + Redis 8.2 + Spanner emulator + Ollama) | 252 passed, 3 skipped | **281 passed, 3 skipped** (Qdrant, Pinecone, multi-process) |
+| Redis-backed tests (`-k redis`, incl. Ollama) | — | 95 passed |
+| In-process only / core-only install | — | 185 passed, 99 skipped / 175 passed, 103 skipped |
+| Independent review files | unchanged | unchanged (byte-identical; SHA-256 verified), passing |
+| New regression tests (`test_manual_review.py`, 26) | 24 failed, 2 passed (the two that pass are guards) | 26 passed |
+| Semantic tests (Ollama, in-process + Redis) | 2 passed | 4 passed (the ranking test now sets the floor to 0 explicitly; a new test checks the floor on the profile set) |
+| Spanner emulator | 7 passed | 8 passed |
+| Dashboard type-check + build, landing build | pass | pass |
+
+In the dashboard, with the reported configuration (redis + Ollama + offline LLM), I checked in headless Chrome:
+- **System page:** no data-loss banner. A persistence warning appears only because the test Redis runs without
+  AOF/RDB, plus a separate offline-LLM note.
+- **Import of 32 items:** progress shown, button disabled. 30 imported; the 2 invalid items stay in the editor with
+  their errors.
+- **Same import retried:** "30 already present", and the store still holds 30 memories.
+- **Recall:** computed, then a cache hit whose trace lists only `cache_lookup` and `cache_validate`.
+
 ## Known limitations and remaining work
 
 - **Contended writes on Redis.** `WATCH` retries reach about 30–60 writes/s for 40 concurrent writers of one
@@ -277,5 +353,21 @@ Remaining limitations from this round:
 - **Consolidation is synchronous** in the request. Move it to a queue if p95 end-session exceeds about 15 s.
 - **Deleting a team or agent** retires its id permanently and keeps its memories for tenant admins to review or delete.
   A retired id can never be reused, even after its memories are deleted. Recreating it raises 409; choose a new id.
+- **The relevance floor drops indirect answers.** At 0.32, EmbeddingGemma misses about 17% of answerable questions
+  whose answer needs inference (a steakhouse question against "Ada is vegetarian", cosine 0.25), and about 18% of
+  unanswerable questions that share surface features still return a memory ("favourite colour" against "favorite
+  programming language", 0.43). A bi-encoder alone cannot separate these. Callers can raise the floor per query;
+  lowering it needs `EVERSTATE_RECALL_MIN_SIMILARITY`.
+- **Only EmbeddingGemma is calibrated.** Vertex `gemini-embedding-001` and OpenAI-compatible embedders keep the
+  permissive 0.1 until calibrated with `benchmarks.run --suites relevance` (that needs their credentials; not done
+  here). The calibration set is 104 hand-written questions, so treat the floor as a measured default, not a guarantee.
+- **No re-embedding tool** (audit EMB-MODEL). Switching to the faster Q8 EmbeddingGemma, or to any other model, hides
+  existing memories until they are re-embedded.
+- **Embedding on CPU in Docker is slow** (0.7–1.9 s per query, BF16). Interactive recall pays this once per new query;
+  the import pays it once per memory, about 1 s each.
+- **Import duplicate checks are not atomic.** Two concurrent imports of the same file can both write a proposal.
+  The same holds for two concurrent imports of the same transcript and their turns. ACTIVE writes are still
+  deduplicated atomically.
+- **Redis persistence is reported, not enforced.** `durable` is `null` where `CONFIG` is blocked (Memorystore).
 - **The dashboard has no automated UI tests.** It was verified by type-check, build and a scripted headless walkthrough.
 - **Local developer login sessions** live in process memory and are lost on restart (development only).

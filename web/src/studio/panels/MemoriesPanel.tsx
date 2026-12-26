@@ -20,6 +20,8 @@ import {
 } from "../../components/ui";
 import { DetailRow, EmptyPanel, ErrorNote, MemoryCard, ScopeTag, statusTone, type PanelProps } from "../shared";
 
+const IMPORT_CHUNK = 25;   // memories per request
+
 const KINDS: MemoryKind[] = ["fact", "preference", "guardrail", "procedure", "episode"];
 const STATUSES = ["active", "proposed", "superseded", "rejected", "all"] as const;
 type Status = (typeof STATUSES)[number];
@@ -180,6 +182,8 @@ export function MemoriesPanel({ onChange }: PanelProps) {
   const [editorDraft, setEditorDraft] = useState<Draft>({ target: "user:", key: "", content: "", kind: "fact", confidence: 1 });
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
+  const [importing, setImporting] = useState<{ done: number; total: number } | null>(null);
+  const [importErrors, setImportErrors] = useState<Array<{ index: number; error: string }>>([]);
   const resource = useResource(() => api.memories.list({ status, limit: 2000 }), [status]);
   const memories = resource.data?.memories ?? [];
 
@@ -224,19 +228,58 @@ export function MemoriesPanel({ onChange }: PanelProps) {
   };
 
   const importAll = async () => {
+    if (importing) return;                       // one import at a time
+    let items: unknown[];
     try {
-      const parsed = JSON.parse(importText) as { memories?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
-      const items = Array.isArray(parsed) ? parsed : parsed.memories ?? [];
-      const res = await api.memories.import(items);
-      toast(res.errors.length ? "error" : "success", `Imported ${res.active} active, ${res.proposed} proposed`,
-        res.errors.length ? `${res.errors.length} skipped: ${res.errors[0].error}` : undefined);
+      const parsed = JSON.parse(importText) as { memories?: unknown } | unknown[];
+      const list = Array.isArray(parsed) ? parsed : parsed?.memories;
+      if (!Array.isArray(list) || !list.length) throw new Error('expected {"memories": [...]} or a list of memories');
+      items = list;
+    } catch (cause) {
+      toast("error", "Not a valid export file", errorMessage(cause));
+      return;
+    }
+    // Small requests: progress is visible, no request runs long enough to hit a proxy timeout, and a
+    // failure stops at a known item. The server skips memories that are already present, so
+    // retrying the whole file after a failure is safe.
+    const totals = { active: 0, proposed: 0, unchanged: 0 };
+    const errors: Array<{ index: number; error: string }> = [];
+    let stopped: string | null = null;
+    setImportErrors([]);
+    setImporting({ done: 0, total: items.length });
+    try {
+      for (let start = 0; start < items.length && !stopped; start += IMPORT_CHUNK) {
+        const chunk = items.slice(start, start + IMPORT_CHUNK);
+        try {
+          const res = await api.memories.import(chunk);
+          totals.active += res.active;
+          totals.proposed += res.proposed;
+          totals.unchanged += res.unchanged;
+          errors.push(...res.errors.map((e) => ({ index: start + e.index, error: e.error })));
+          if (res.stopped) stopped = `item ${start + res.stopped.index + 1}: ${res.stopped.error}`;
+          setImporting({ done: start + (res.stopped ? res.stopped.index : chunk.length), total: items.length });
+        } catch (cause) {
+          stopped = `items ${start + 1}–${start + chunk.length}: ${errorMessage(cause)}`;
+        }
+      }
+    } finally {
+      setImporting(null);
+    }
+    const summary = `${totals.active} active, ${totals.proposed} proposed, ${totals.unchanged} already present`;
+    if (stopped) {
+      toast("error", "Import stopped", `At ${stopped}. Imported so far: ${summary}. Retrying the file is safe: memories already imported are skipped.`);
+    } else if (errors.length) {
+      toast("error", `Imported ${summary}; ${errors.length} failed`, "The failed items are left in the editor to fix and retry.");
+      setImportErrors(errors);
+      setImportText(JSON.stringify({ memories: errors.map((e) => items[e.index]) }, null, 2));
+    } else {
+      toast("success", `Imported ${summary}`);
       setImportOpen(false);
       setImportText("");
-      await refresh();
-    } catch (cause) {
-      toast("error", "Import failed", errorMessage(cause));
     }
+    if (totals.active + totals.proposed) await refresh();
   };
+  const closeImport = () => { if (!importing) { setImportOpen(false); setImportErrors([]); } };
 
   return (
     <div className="stack">
@@ -287,11 +330,25 @@ export function MemoriesPanel({ onChange }: PanelProps) {
 
       <MemoryDetail memory={selected} onClose={() => setSelected(null)} onChanged={() => void refresh()} onEdit={openEditor} />
       <MemoryEditor open={editorOpen} onClose={() => setEditorOpen(false)} initial={editorDraft} onSaved={() => void refresh()} />
-      <Modal open={importOpen} onClose={() => setImportOpen(false)} title="Import memories" wide
-        description="Paste an export file. Personal memories become active; shared-scope memories become proposals."
-        footer={<><Button variant="ghost" onClick={() => setImportOpen(false)}>Cancel</Button>
-          <Button variant="primary" onClick={importAll} disabled={!importText.trim()}>Import</Button></>}>
-        <Textarea rows={14} value={importText} onChange={(event) => setImportText(event.target.value)}
+      <Modal open={importOpen} onClose={closeImport} title="Import memories" wide
+        description="Paste an export file. Personal memories become active; shared-scope memories become proposals. Memories already present are skipped."
+        footer={<><Button variant="ghost" onClick={closeImport} disabled={!!importing}>Cancel</Button>
+          <Button variant="primary" onClick={importAll} disabled={!importText.trim() || !!importing} loading={!!importing}>
+            {importing ? `Importing ${importing.done} / ${importing.total}…` : "Import"}
+          </Button></>}>
+        {importing ? (
+          <Banner tone="info">Embedding and storing memories. With a local embedding model this can take about a second per memory; keep this dialog open.</Banner>
+        ) : null}
+        {importErrors.length ? (
+          <Banner tone="warning">
+            <div>
+              {importErrors.length} {importErrors.length === 1 ? "memory was" : "memories were"} not imported (numbered as in the original file):
+              {importErrors.slice(0, 5).map((e) => <div key={e.index} className="mono" style={{ fontSize: "var(--text-caption-1)" }}>#{e.index + 1}: {e.error}</div>)}
+              {importErrors.length > 5 ? <div>…and {importErrors.length - 5} more.</div> : null}
+            </div>
+          </Banner>
+        ) : null}
+        <Textarea rows={14} value={importText} disabled={!!importing} onChange={(event) => setImportText(event.target.value)}
           placeholder='{"memories": [{"scope": "user", "key": "editor", "content": "I use Zed.", "kind": "preference"}]}' />
         <Button size="sm" variant="ghost" icon="copy" onClick={() => copyText('{"memories": [{"scope": "user", "key": "editor", "content": "I use Zed.", "kind": "preference"}]}')}>Copy example</Button>
       </Modal>

@@ -8,6 +8,7 @@ import type {
   ConsolidationResult,
   Describe,
   Health,
+  ImportResult,
   Me,
   Memory,
   MemoryKind,
@@ -122,8 +123,7 @@ export const api = {
       post<{ deleted: string[]; planes: Record<string, number>; incomplete: string[] }>("/api/v2/memories/delete", { ids }),
     feedback: (memory_ids: string[], helpful: boolean) => post<{ updated: string[] }>("/api/v2/feedback", { memory_ids, helpful }),
     export: () => request<{ format: string; memories: Array<Record<string, unknown>> }>("/api/v2/export"),
-    import: (memories: Array<Record<string, unknown>>) =>
-      post<{ active: number; proposed: number; errors: Array<{ index: number; error: string }> }>("/api/v2/import", { memories }),
+    import: (memories: unknown[]) => post<ImportResult>("/api/v2/import", { memories }),
   },
 
   recall: (body: RecallInput) => post<RecallResponse>("/api/v2/recall", body),

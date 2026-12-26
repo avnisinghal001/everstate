@@ -37,10 +37,15 @@ PROFILE_DEFAULTS: dict[str, dict[str, str]] = {
               "embedder": "vertex", "llm": "gemini", "researcher": "none"},
 }
 
-# Adapters that lose data on restart or are not shared between instances, and stand-ins that
-# are not real models. None of them may serve production traffic by accident (audit OPS-01).
-EPHEMERAL = {"store": {"memory"}, "index": {"memory"}, "events": {"memory"}, "directory": {"memory"},
-             "cache": {"memory"}, "embedder": {"hashing"}, "llm": {"offline"}}
+# Three different reasons an adapter must not serve production traffic by accident (audit OPS-01).
+# They are reported separately because they mean different things to an operator:
+#   NON_DURABLE    data lives in process memory and is lost on restart
+#   PROCESS_LOCAL  not shared between instances, but holds no data (a cache)
+#   STAND_IN       not a real model: output quality, not data, is affected
+NON_DURABLE = {"store": {"memory"}, "index": {"memory"}, "events": {"memory"}, "directory": {"memory"}}
+PROCESS_LOCAL = {"cache": {"memory"}}
+STAND_IN = {"embedder": {"hashing"}, "llm": {"offline"}}
+EPHEMERAL = {**NON_DURABLE, **PROCESS_LOCAL, **STAND_IN}
 
 
 class EmbeddingSettings(BaseModel):
@@ -107,10 +112,38 @@ class VectorDBSettings(BaseModel):
     timeout_seconds: float = 10.0
 
 
+# Relevance floors (minimum cosine similarity for a memory to be recalled), per embedding model
+# family. Similarity scales differ widely between models, so no single global floor works: for
+# EmbeddingGemma the old global 0.1 sat below the best match of every unanswerable question, so
+# recall always returned k memories. Each entry is the threshold that maximises Youden's J
+# (answers kept + unanswerable questions left empty) on the benchmark's positive and negative
+# questions: `python -m benchmarks.run --suites relevance --embedders ollama` prints it.
+# A model without an entry uses DEFAULT_MIN_SIMILARITY, which filters only near-orthogonal noise;
+# calibrate it the same way and set EVERSTATE_RECALL_MIN_SIMILARITY (an explicit value always wins).
+CALIBRATED_MIN_SIMILARITY: dict[str, float] = {
+    # 2026-12-26, 48 answerable / 56 unanswerable questions: keeps 83% of answers and leaves 82% of
+    # unanswerable questions empty (0.1 kept 100% but left 2% empty). Indirect questions whose
+    # answer needs inference ("steakhouse?" -> "vegetarian", cosine 0.25) are the 17% it drops.
+    "embeddinggemma": 0.32,
+}
+DEFAULT_MIN_SIMILARITY = 0.1
+
+
+def min_similarity_for(model_id: str, configured: float | None = None) -> tuple[float, str]:
+    """(floor, source) for an embedding model: the configured value, else its calibrated floor,
+    else the permissive default. Model ids match by family: `embeddinggemma:latest` -> `embeddinggemma`."""
+    if configured is not None:
+        return configured, "configured"
+    family = model_id.split(":", 1)[0].strip().lower()
+    if family in CALIBRATED_MIN_SIMILARITY:
+        return CALIBRATED_MIN_SIMILARITY[family], "calibrated"
+    return DEFAULT_MIN_SIMILARITY, "default (uncalibrated)"
+
+
 class RecallSettings(BaseModel):
     k: int = 8
     candidate_multiplier: int = 4       # fetch k * m candidates before re-scoring/arbitration
-    min_similarity: float = 0.1          # cosine floor; embedding models differ in scale, tune per model
+    min_similarity: float | None = None  # cosine floor; None = calibrated per model (min_similarity_for)
     w_similarity: float = 0.75
     w_recency: float = 0.15
     w_confidence: float = 0.10
@@ -156,9 +189,20 @@ class Settings(BaseModel):
     def describe(self) -> dict[str, str]:
         return {p: getattr(self, p) for p in ("profile", *PORT_NAMES)}
 
+    def _ports_in(self, table: Mapping[str, set[str]]) -> dict[str, str]:
+        return {p: getattr(self, p) for p, names in table.items() if getattr(self, p) in names}
+
     def ephemeral_ports(self) -> dict[str, str]:
-        """Ports configured with an in-process or stand-in adapter."""
-        return {p: getattr(self, p) for p, names in EPHEMERAL.items() if getattr(self, p) in names}
+        """Ports configured with an in-process or stand-in adapter (refused on Cloud Run)."""
+        return self._ports_in(EPHEMERAL)
+
+    def non_durable_ports(self) -> dict[str, str]:
+        """Ports whose data is lost when the process restarts."""
+        return self._ports_in(NON_DURABLE)
+
+    def stand_in_ports(self) -> dict[str, str]:
+        """Model ports served by a stand-in (rule-based LLM, hashing embedder)."""
+        return self._ports_in(STAND_IN)
 
     def check_deployable(self, env: Mapping[str, str] | None = None) -> None:
         """Refuse to serve production traffic from adapters that silently lose data (OPS-01).

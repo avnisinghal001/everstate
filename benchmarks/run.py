@@ -3,12 +3,17 @@
     python -m benchmarks.run                                   # quick: hashing embedder, local + redis
     python -m benchmarks.run --embedders hashing,ollama        # + real semantic model (EmbeddingGemma)
     python -m benchmarks.run --scale 1000,10000                # latency scaling per backend
+    python -m benchmarks.run --suites relevance --embedders ollama --backends local --distractors 200
 
 Suites
   quality       recall@1, recall@5, MRR for 40 paraphrased questions hidden among distractors,
                 with 95% Wilson confidence intervals (n=40 is small: read the interval, not the point)
   latency       remember throughput; query embedding; retrieval (cache off, embedding excluded);
                 end-to-end recall (uncached embedding + retrieval); cached recall
+  relevance     answerable vs unanswerable questions (TARGETS + NEGATIVES among distractors, and
+                PROFILE + PROFILE_NEGATIVES on their own): how often the answer is returned, how
+                often an unanswerable question returns nothing, how many unrelated memories come
+                back; plus the Youden-optimal relevance floor for the embedding model
   precedence    fraction of scope-conflict cases resolved to the expected scope
   consolidation grounding gate on a *scripted* candidate list (it tests the gate, not a real LLM)
   concurrency   N concurrent writers of one key through separate engine instances on a shared
@@ -35,7 +40,8 @@ from typing import Any
 from everstate import Everstate, MemoryKind, Scope, Settings, __version__
 from everstate.ports import LLMRequest, LLMResponse
 
-from .datasets import (CONSOLIDATION_CANDIDATES, CONSOLIDATION_LOG, ORG_TONE, PRECEDENCE, TARGETS, distractors)
+from .datasets import (CONSOLIDATION_CANDIDATES, CONSOLIDATION_LOG, NEGATIVES, ORG_TONE, PRECEDENCE, PROFILE,
+                       PROFILE_NEGATIVES, TARGETS, distractors)
 
 RESULTS = pathlib.Path(__file__).parent / "results"
 TENANT, ACTOR = "bench", "bench@everstate.dev"
@@ -98,6 +104,93 @@ async def quality(es: Everstate) -> dict[str, Any]:
     n = len(TARGETS)
     return {"recall@1": round(r1 / n, 3), "recall@1_ci95": wilson(r1, n), "recall@5": round(r5 / n, 3),
             "recall@5_ci95": wilson(r5, n), "mrr": round(rr / n, 3), "n": n, "misses": misses[:10]}
+
+
+PREVIOUS_DEFAULT_FLOOR = 0.1   # the single global floor used for every model before calibration
+
+
+async def _relevance_set(es: Everstate, tenant: str, scope: Scope, answerable: list[tuple[str, str]],
+                         unanswerable: list[str]) -> dict[str, Any]:
+    """Recall through the engine at its effective floor, and record raw similarities (floor 0) so
+    other floors can be evaluated exactly as the Score stage applies them (sim >= floor, then top k)."""
+    recall_settings = es.rt.settings.recall
+    engine = {"answered": 0, "at1": 0, "noise": 0, "empty": 0, "neg_noise": 0}
+    for key, question in answerable:
+        keys = [sm.memory.key for sm in (await es.recall(tenant, question, scopes=[scope], use_cache=False)).memories]
+        engine["answered"] += key in keys
+        engine["at1"] += bool(keys) and keys[0] == key
+        engine["noise"] += len([x for x in keys if x != key])
+    for question in unanswerable:
+        n = len((await es.recall(tenant, question, scopes=[scope], use_cache=False)).memories)
+        engine["empty"] += n == 0
+        engine["neg_noise"] += n
+    configured, recall_settings.min_similarity = recall_settings.min_similarity, 0.0
+    try:
+        raw_pos = [(key, [(sm.similarity, sm.memory.key) for sm in
+                          (await es.recall(tenant, q, scopes=[scope], k=50, use_cache=False)).memories])
+                   for key, q in answerable]
+        raw_neg = [[(sm.similarity, sm.memory.key) for sm in
+                    (await es.recall(tenant, q, scopes=[scope], k=50, use_cache=False)).memories]
+                   for q in unanswerable]
+    finally:
+        recall_settings.min_similarity = configured
+    npos, nneg = len(answerable), len(unanswerable)
+    return {
+        "answerable": npos, "unanswerable": nneg,
+        "engine": {"answer_returned": round(engine["answered"] / npos, 3), "answer_returned_ci95": wilson(engine["answered"], npos),
+                   "answer_at_1": round(engine["at1"] / npos, 3),
+                   "unrelated_per_answerable": round(engine["noise"] / npos, 2),
+                   "unanswerable_empty": round(engine["empty"] / nneg, 3),
+                   "unanswerable_empty_ci95": wilson(engine["empty"], nneg),
+                   "memories_per_unanswerable": round(engine["neg_noise"] / nneg, 2)},
+        "_raw": {"pos": raw_pos, "neg": raw_neg, "k": recall_settings.k},
+    }
+
+
+def _at_floor(raw: dict[str, Any], floor: float) -> dict[str, Any]:
+    k, pos, neg = raw["k"], raw["pos"], raw["neg"]
+    kept = [(key, [kk for s, kk in hits if s >= floor][:k]) for key, hits in pos]
+    returned = [min(k, sum(s >= floor for s, _ in hits)) for hits in neg]
+    return {"answer_returned": round(sum(key in keys for key, keys in kept) / len(pos), 3),
+            "unrelated_per_answerable": round(sum(len([x for x in keys if x != key]) for key, keys in kept) / len(pos), 2),
+            "unanswerable_empty": round(sum(n == 0 for n in returned) / len(neg), 3),
+            "memories_per_unanswerable": round(sum(returned) / len(neg), 2)}
+
+
+def youden_floor(raws: list[dict[str, Any]]) -> dict[str, Any]:
+    """The floor maximising J = (answers kept) + (unanswerable left empty) - 1 over all sets; ties
+    go to the lower floor (keep answers). A positive counts the answer's own similarity."""
+    pos = [next((s for s, kk in hits if kk == key), 0.0) for raw in raws for key, hits in raw["pos"]]
+    neg = [max((s for s, _ in hits), default=0.0) for raw in raws for hits in raw["neg"]]
+    best = (-2.0, 0.0)
+    for t in [i / 100 for i in range(5, 96)]:
+        j = sum(p >= t for p in pos) / len(pos) + sum(n < t for n in neg) / len(neg) - 1
+        if j > best[0] + 1e-9:
+            best = (j, t)
+    return {"floor": best[1], "youden_j": round(best[0], 3), "answerable": len(pos), "unanswerable": len(neg)}
+
+
+async def relevance(es: Everstate) -> dict[str, Any]:
+    from everstate.config import min_similarity_for
+    from everstate.domain import Memory, Provenance
+
+    floor, source = min_similarity_for(es.rt.embedder.model_id, es.rt.settings.recall.min_similarity)
+    profile_tenant = f"{TENANT}-profile"
+    await es.remember_many(profile_tenant, ACTOR, [
+        Memory(tenant_id=profile_tenant, scope=USER, kind=MemoryKind.FACT, key=k, content=text,
+               provenance=Provenance("bench", ACTOR)) for k, text, _ in PROFILE])
+    sets = {
+        "targets_among_distractors": await _relevance_set(es, TENANT, USER, [(k, q) for k, _, _, q in TARGETS],
+                                                          [q for _, q in NEGATIVES]),
+        "profile": await _relevance_set(es, profile_tenant, USER, [(k, q) for k, _, q in PROFILE], PROFILE_NEGATIVES),
+    }
+    raws = [st.pop("_raw") for st in sets.values()]
+    calibrated = youden_floor(raws)
+    for st, raw in zip(sets.values(), raws):
+        st["previous_default"] = _at_floor(raw, PREVIOUS_DEFAULT_FLOOR)
+        st["at_youden_floor"] = _at_floor(raw, calibrated["floor"])
+    return {"floor": floor, "floor_source": source, "previous_default_floor": PREVIOUS_DEFAULT_FLOOR,
+            "youden": calibrated, "sets": sets}
 
 
 async def latency(es: Everstate, rounds: int) -> dict[str, Any]:
@@ -180,7 +273,11 @@ async def concurrency(backend: str, dims: int, redis_url: str, writers: int = 40
             "active": sum(m.status is MemoryStatus.ACTIVE for m in rows), "writes_per_s": round(writers / elapsed, 1)}
 
 
-async def run_one(backend: str, embedder: str, dims: int, n_distractors: int, rounds: int, redis_url: str) -> dict[str, Any]:
+SUITES = ("quality", "latency", "relevance", "precedence", "consolidation", "concurrency")
+
+
+async def run_one(backend: str, embedder: str, dims: int, n_distractors: int, rounds: int, redis_url: str,
+                  suites: tuple[str, ...] = SUITES) -> dict[str, Any]:
     s = settings_for(backend, embedder, dims, redis_url)
     async with Everstate.from_settings(s) as es:
         throughput = await load(es, n_distractors)
@@ -188,22 +285,57 @@ async def run_one(backend: str, embedder: str, dims: int, n_distractors: int, ro
             "backend": backend, "embedder": embedder, "embedding_model": es.rt.embedder.model_id,
             "dimensions": dims, "index_engine": getattr(es.rt.index, "engine", "exact-bruteforce"),
             "corpus": len(TARGETS) + n_distractors, "remember_per_s": round(throughput, 1),
-            "quality": await quality(es), "latency": await latency(es, rounds),
         }
-        out["precedence"] = await precedence(es)
-        out["consolidation"] = await consolidation(es)
-    out["concurrency"] = await concurrency(backend, dims, redis_url)
+        if "quality" in suites:
+            out["quality"] = await quality(es)
+        if "latency" in suites:
+            out["latency"] = await latency(es, rounds)
+        if "relevance" in suites:
+            out["relevance"] = await relevance(es)
+        if "precedence" in suites:
+            out["precedence"] = await precedence(es)
+        if "consolidation" in suites:
+            out["consolidation"] = await consolidation(es)
+    if "concurrency" in suites:
+        out["concurrency"] = await concurrency(backend, dims, redis_url)
     return out
 
 
+def markdown_relevance(runs: list[dict[str, Any]]) -> list[str]:
+    lines = ["", "Relevance: answerable questions should return their memory, unanswerable ones nothing. "
+             "Engine = measured through recall at the effective floor; the previous global floor "
+             f"({PREVIOUS_DEFAULT_FLOOR}) is evaluated on the same raw similarities.", "",
+             "| backend | model | set | floor (source) | answer returned [95% CI] | answer @1 | unrelated per answerable | unanswerable empty [95% CI] | memories per unanswerable | with floor 0.1: answer / empty / unrelated |",
+             "|---|---|---|---|---:|---:|---:|---:|---:|---|"]
+    for r in runs:
+        rel = r.get("relevance")
+        if not rel:
+            continue
+        for name, st in rel["sets"].items():
+            e, prev = st["engine"], st["previous_default"]
+            ca, ce = e["answer_returned_ci95"], e["unanswerable_empty_ci95"]
+            lines.append(f"| {r['backend']} | {r['embedding_model']} | {name} ({st['answerable']} / {st['unanswerable']}) | "
+                         f"{rel['floor']} ({rel['floor_source']}) | {e['answer_returned']:.0%} [{ca[0]:.0%}, {ca[1]:.0%}] | "
+                         f"{e['answer_at_1']:.0%} | {e['unrelated_per_answerable']} | {e['unanswerable_empty']:.0%} [{ce[0]:.0%}, {ce[1]:.0%}] | "
+                         f"{e['memories_per_unanswerable']} | {prev['answer_returned']:.0%} / {prev['unanswerable_empty']:.0%} / {prev['unrelated_per_answerable']} |")
+        y = rel["youden"]
+        lines.append(f"| {r['backend']} | {r['embedding_model']} | Youden-optimal floor on these {y['answerable']} / {y['unanswerable']} questions | "
+                     f"{y['floor']} (J = {y['youden_j']}) | | | | | | |")
+    return lines
+
+
 def markdown(report: dict[str, Any]) -> str:
-    lines = [f"Run {report['timestamp']} · everstate {report['everstate']} · {report['machine']} · Redis vector quantization {report.get('redis_vectorset_quant')}", "",
-             "Retrieve = vector search + hydrate + score + arbitrate with the recall cache off and the query embedding excluded.",
-             "End-to-end = an uncached query embedding plus retrieval: what a first-time question costs.",
-             f"Quality: {report['runs'][0]['quality']['n']} hand-written paraphrase questions; brackets are 95% Wilson intervals.", "",
-             "| backend | embedder (model, dims) | corpus | recall@1 [95% CI] | recall@5 [95% CI] | MRR | query embed p50 | retrieve p50 / p95 | end-to-end p50 / p95 | cached recall p50 | remember/s |",
-             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
-    for r in report["runs"]:
+    runs = report["runs"]
+    lines = [f"Run {report['timestamp']} · everstate {report['everstate']} · {report['machine']} · Redis vector quantization {report.get('redis_vectorset_quant')}"]
+    if any("quality" in r and "latency" in r for r in runs):
+        lines += ["", "Retrieve = vector search + hydrate + score + arbitrate with the recall cache off and the query embedding excluded.",
+                  "End-to-end = an uncached query embedding plus retrieval: what a first-time question costs.",
+                  f"Quality: {len(TARGETS)} hand-written paraphrase questions; brackets are 95% Wilson intervals.", "",
+                  "| backend | embedder (model, dims) | corpus | recall@1 [95% CI] | recall@5 [95% CI] | MRR | query embed p50 | retrieve p50 / p95 | end-to-end p50 / p95 | cached recall p50 | remember/s |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for r in runs:
+        if "quality" not in r or "latency" not in r:
+            continue
         q, lat = r["quality"], r["latency"]
         ci1, ci5 = q["recall@1_ci95"], q["recall@5_ci95"]
         lines.append(f"| {r['backend']} ({r['index_engine']}) | {r['embedding_model']}, {r['dimensions']} | {r['corpus']:,} | "
@@ -212,14 +344,19 @@ def markdown(report: dict[str, Any]) -> str:
                      f"{lat['recall_cold_ms']['p50']} / {lat['recall_cold_ms']['p95']} ms | "
                      f"{lat['recall_e2e_ms']['p50']} / {lat['recall_e2e_ms']['p95']} ms | {lat['recall_warm_ms']['p50']} ms | "
                      f"{r['remember_per_s']:,.0f} |")
-    gov = report["runs"][0]
-    lines += ["", f"Scope precedence: {gov['precedence']['accuracy']:.0%} of {gov['precedence']['cases']} hand-written cases. "
-              f"Consolidation gate on a scripted list of {gov['consolidation']['candidates']} candidates (no real LLM): "
-              f"precision {gov['consolidation']['precision']:.0%}, recall {gov['consolidation']['recall']:.0%}, "
-              f"fabricated accepted: {gov['consolidation']['fabricated_accepted'] or 'none'}.", "",
-              "| backend | concurrent writers | engine replicas | versions stored | ACTIVE versions | writes/s |",
-              "|---|---:|---:|---:|---:|---:|"]
-    for r in report["runs"]:
+    lines += markdown_relevance(runs)
+    gov = runs[0]
+    if "precedence" in gov and "consolidation" in gov:
+        lines += ["", f"Scope precedence: {gov['precedence']['accuracy']:.0%} of {gov['precedence']['cases']} hand-written cases. "
+                  f"Consolidation gate on a scripted list of {gov['consolidation']['candidates']} candidates (no real LLM): "
+                  f"precision {gov['consolidation']['precision']:.0%}, recall {gov['consolidation']['recall']:.0%}, "
+                  f"fabricated accepted: {gov['consolidation']['fabricated_accepted'] or 'none'}."]
+    if any("concurrency" in r for r in runs):
+        lines += ["", "| backend | concurrent writers | engine replicas | versions stored | ACTIVE versions | writes/s |",
+                  "|---|---:|---:|---:|---:|---:|"]
+    for r in runs:
+        if "concurrency" not in r:
+            continue
         c = r["concurrency"]
         lines.append(f"| {r['backend']} | {c['writers']} | {c['replicas']} | {c['versions']} | {c['active']} | {c['writes_per_s']:,.0f} |")
     if report.get("scaling"):
@@ -264,7 +401,12 @@ async def main() -> None:
     ap.add_argument("--scale", default="", help="comma-separated corpus sizes for the scaling suite")
     ap.add_argument("--redis-url", default=os.environ.get("EVERSTATE_TEST_REDIS_URL", "redis://localhost:6379/0"))
     ap.add_argument("--vectorset-quant", default="Q8", choices=["Q8", "NOQUANT", "BIN"])
+    ap.add_argument("--suites", default=",".join(SUITES), help=f"comma-separated subset of {', '.join(SUITES)}")
     a = ap.parse_args()
+    suites = tuple(x for x in a.suites.split(",") if x)
+    unknown = set(suites) - set(SUITES)
+    if unknown:
+        ap.error(f"unknown suites {sorted(unknown)}; choose from {SUITES}")
     global QUANT
     QUANT = a.vectorset_quant
 
@@ -273,10 +415,13 @@ async def main() -> None:
     for embedder in a.embedders.split(","):
         for backend in backends:
             print(f"▶ {backend} · {embedder}")
-            runs.append(await run_one(backend, embedder, a.dims, a.distractors, a.rounds, a.redis_url))
-            q = runs[-1]["quality"]
-            print(f"  recall@1 {q['recall@1']:.2f}  recall@5 {q['recall@5']:.2f}  MRR {q['mrr']:.2f}  "
-                  f"p50 {runs[-1]['latency']['recall_cold_ms']['p50']} ms")
+            runs.append(await run_one(backend, embedder, a.dims, a.distractors, a.rounds, a.redis_url, suites))
+            if q := runs[-1].get("quality"):
+                print(f"  recall@1 {q['recall@1']:.2f}  recall@5 {q['recall@5']:.2f}  MRR {q['mrr']:.2f}")
+            if rel := runs[-1].get("relevance"):
+                for name, st in rel["sets"].items():
+                    print(f"  {name}: answer returned {st['engine']['answer_returned']:.0%}, "
+                          f"unanswerable empty {st['engine']['unanswerable_empty']:.0%} at floor {rel['floor']}")
     report = {
         "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "everstate": __version__,

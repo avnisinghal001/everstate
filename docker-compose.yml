@@ -20,6 +20,10 @@ services:
     image: ollama/ollama:latest
     ports: ["127.0.0.1:11434:11434"]
     volumes: ["ollama:/root/.ollama"]
+    environment:
+      # Ollama unloads an idle model after 5 minutes; reloading EmbeddingGemma then adds ~1.8 s
+      # to the next request (measured: 2.4 s cold vs 0.8 s warm). Keep it loaded for an hour.
+      OLLAMA_KEEP_ALIVE: "1h"
 
   console:
     build: .

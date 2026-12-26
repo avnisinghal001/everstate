@@ -211,7 +211,7 @@ class RedisMemoryStore:
         return sum(int(r) for r in results[: len(ids)])
 
     async def health(self) -> Mapping[str, Any]:
-        return {**await ping(self._r), "atomic": "watch/multi"}
+        return {**await ping(self._r), "atomic": "watch/multi", "persistence": await persistence(self._r)}
 
 
 async def optimistic(client: Any, attempt: Callable[[Any], Awaitable[T]], *, what: str) -> T:
@@ -236,6 +236,24 @@ async def ping(client: Any) -> dict[str, Any]:
         return {"ok": bool(await client.ping()), "backend": "redis"}
     except Exception as exc:  # pragma: no cover - network
         return {"ok": False, "backend": "redis", "error": str(exc)}
+
+
+async def persistence(client: Any) -> dict[str, Any]:
+    """Whether this Redis keeps data across a restart: AOF on, or RDB snapshots scheduled.
+    `durable` is None when it cannot be determined (managed services often block CONFIG)."""
+    out: dict[str, Any] = {"aof": None, "rdb_save": None, "durable": None}
+    try:
+        info = await client.info("persistence")
+        out["aof"] = bool(int(info.get("aof_enabled", 0)))
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return out
+    try:
+        save = (await client.config_get("save")).get("save", "")
+        out["rdb_save"] = save or ""
+        out["durable"] = out["aof"] or bool(save.strip())
+    except Exception:  # noqa: BLE001 - CONFIG is disabled on Memorystore and some hosts
+        out["durable"] = True if out["aof"] else None
+    return out
 
 
 def build_store(settings: Any, ctx: Any) -> RedisMemoryStore:

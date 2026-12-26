@@ -163,3 +163,21 @@ async def test_spanner_retired_ids_pending_counts_and_honest_receipts(es):
     with patch.object(es.rt, "bump_generation", side_effect=lost_bump):
         receipt = await ada.forget([row.id])
     assert receipt.incomplete == ("recall_cache",) and receipt.planes["store"] == 1
+
+
+async def test_spanner_imports_are_retry_safe(es):
+    """Manual-test fixes on Spanner: re-importing memories and transcripts writes nothing twice."""
+    org = f"acme{uuid.uuid4().hex[:6]}.com"
+    ada = MemoryService(es, principal_for(f"ada@{org}", org_domains=[org]), ServiceConfig(org_domains=frozenset({org})))
+    file = [{"key": "editor", "content": "I use Zed.", "kind": "preference"},
+            {"scope": "org", "key": "tone", "content": "Use a formal tone."},
+            {"key": "bad", "content": "x", "kind": "nonsense"}]
+    first = await ada.import_memories(file)
+    assert (first["active"], first["proposed"], first["unchanged"], len(first["errors"])) == (1, 1, 0, 1)
+    again = await ada.import_memories(file)
+    assert (again["active"], again["proposed"], again["unchanged"]) == (0, 0, 2)
+    assert len(await ada.proposals()) == 1
+    text = "user: My name is Ada.\nassistant: Hi Ada."
+    assert await ada.import_transcript(session="imp", content=text) == (2, "text")
+    assert await ada.import_transcript(session="imp", content=text) == (2, "text")
+    assert len(await ada.session_events("imp")) == 2

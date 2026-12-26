@@ -104,7 +104,7 @@ class Score:
 
     async def __call__(self, s: RecallState) -> RecallState:
         cfg, now = s.rt.settings.recall, time.time()
-        floor = max(cfg.min_similarity, s.query.min_similarity)
+        floor = max(s.rt.min_similarity, s.query.min_similarity)
         for hit in s.hits:
             m = s.memories.get(hit.memory_id)
             if m is None or hit.similarity < floor:

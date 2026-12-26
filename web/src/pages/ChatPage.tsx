@@ -116,6 +116,7 @@ function CaptureStage({ onCaptured }: { onCaptured: () => void }) {
   };
 
   const importTranscript = async () => {
+    if (busy) return;                            // one import at a time
     if (!uploadText.trim()) {
       toast("error", "Nothing to import", "Paste a transcript or choose a file first.");
       return;
@@ -127,7 +128,8 @@ function CaptureStage({ onCaptured }: { onCaptured: () => void }) {
       setUploadText("");
       onCaptured();
     } catch (cause) {
-      toast("error", "Import failed", errorMessage(cause));
+      // The text is kept: retrying is safe, turns already stored by this import are skipped.
+      toast("error", "Import failed", `${errorMessage(cause)}. Retrying is safe: turns already imported are skipped.`);
     } finally {
       setBusy(false);
     }
@@ -507,7 +509,11 @@ function RecallStage() {
             {Object.entries(stages).map(([stage, ms]) => (
               <div key={stage} className="row-between"><span className="muted">{stage}</span><span className="mono">{Number(ms).toFixed(2)} ms</span></div>
             ))}
-            <div className="row-between"><span className="muted">Candidates → hydrated</span><span className="mono">{result.trace.candidates ?? 0} → {result.trace.hydrated ?? 0}</span></div>
+            {result.cache_hit ? (
+              <div className="row-between"><span className="muted">Re-validated against the store</span><span className="mono">{result.trace.validated ?? 0} memories</span></div>
+            ) : (
+              <div className="row-between"><span className="muted">Candidates → hydrated</span><span className="mono">{result.trace.candidates ?? 0} → {result.trace.hydrated ?? 0}</span></div>
+            )}
             {result.context ? <pre className="code-block" style={{ whiteSpace: "pre-wrap" }}>{result.context}</pre> : null}
           </div>
         ) : null}

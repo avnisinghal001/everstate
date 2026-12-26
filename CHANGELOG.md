@@ -22,6 +22,16 @@ One engine, one service. Breaking changes throughout (there were no production u
   default model ids that could not be verified.
 - **Tests:** contract kit extended with concurrency checks; suites run against Redis 8 and the
   Cloud Spanner emulator in CI.
+- **Recall relevance:** the similarity floor is calibrated per embedding model (EmbeddingGemma
+  0.32, Youden-optimal on answerable and unanswerable benchmark questions), so unrelated
+  questions return nothing; `benchmarks.run --suites relevance` calibrates other models.
+- **Honest recall timings:** a cache hit reports its own lookup and validation, not the timings
+  of the computation that filled it.
+- **Imports:** validated per item, safe to retry (already-present memories, pending proposals
+  and transcript turns are skipped), with progress and partial results in the dashboard.
+- **Durability reporting:** in-memory storage, a process-local cache and stand-in models are
+  reported separately, and Redis persistence (AOF/RDB) is probed, so an offline LLM is no longer
+  reported as data loss. Embedding timeouts scale with batch size.
 
 
 ## 1.0.0

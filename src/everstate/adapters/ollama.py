@@ -16,7 +16,7 @@ import httpx
 
 from everstate.domain import AdapterUnavailable
 from everstate.ports import EmbedTask
-from everstate.vectors import normalize, truncate
+from everstate.vectors import embed_timeout, normalize, truncate
 
 _PROMPTS = {
     "embeddinggemma": {
@@ -31,6 +31,7 @@ class OllamaEmbedder:
         self.model_id = model
         self.dimensions = dimensions
         self._batch = max(1, batch_size)
+        self._timeout = timeout
         self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout)
         family = model.split(":", 1)[0]
         self._prompts = _PROMPTS.get(family)
@@ -43,7 +44,8 @@ class OllamaEmbedder:
         for start in range(0, len(texts), self._batch):
             chunk = [self._format(t, task) for t in texts[start:start + self._batch]]
             try:
-                resp = await self._client.post("/api/embed", json={"model": self.model_id, "input": chunk})
+                resp = await self._client.post("/api/embed", json={"model": self.model_id, "input": chunk},
+                                               timeout=embed_timeout(self._timeout, len(chunk)))
                 resp.raise_for_status()
             except httpx.HTTPError as exc:
                 raise AdapterUnavailable(f"Ollama embed failed ({self.model_id}): {exc}") from exc

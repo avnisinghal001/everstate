@@ -18,7 +18,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeVar
 
 from everstate.domain import LLMError
 from everstate.ports import Cache, EmbedTask, Embedder, LLM, LLMRequest, LLMResponse
-from everstate.vectors import from_float32_bytes, to_float32_bytes
+from everstate.vectors import embed_timeout, from_float32_bytes, to_float32_bytes
 
 log = logging.getLogger("everstate.serving")
 T = TypeVar("T")
@@ -173,8 +173,10 @@ class CachedEmbedder:
 
 
 class ResilientEmbedder:
-    """Timeout and retries apply per chunk of `batch_size` texts, so a large import does not
-    hit a timeout sized for one request, and a retry repeats only the failed chunk."""
+    """Timeout and retries apply per chunk of `batch_size` texts, and a retry repeats only the
+    failed chunk. A chunk's timeout grows with its size (`everstate.vectors.embed_timeout`), so a
+    single query keeps the tight budget and a large chunk is not cancelled while a local model is
+    still working through it."""
 
     def __init__(self, inner: Embedder, *, timeout: float, retries: int, batch_size: int = 64) -> None:
         self.inner = inner
@@ -182,11 +184,15 @@ class ResilientEmbedder:
         self.dimensions = inner.dimensions
         self._timeout, self._retries, self._batch = timeout, retries, max(1, batch_size)
 
+    def timeout_for(self, n_texts: int) -> float:
+        return embed_timeout(self._timeout, n_texts)
+
     async def embed(self, texts: Sequence[str], *, task: EmbedTask = EmbedTask.DOCUMENT) -> list[list[float]]:
         out: list[list[float]] = []
         for start in range(0, len(texts), self._batch):
             chunk = list(texts[start:start + self._batch])
-            out += await call_with_retries(lambda c=chunk: self.inner.embed(c, task=task), timeout=self._timeout,
+            out += await call_with_retries(lambda c=chunk: self.inner.embed(c, task=task),
+                                           timeout=self.timeout_for(len(chunk)),
                                            retries=self._retries, what=f"embed[{self.model_id}]")
         return out
 

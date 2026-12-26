@@ -13,6 +13,7 @@ boundaries and the memory lifecycle.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
@@ -51,6 +52,43 @@ class ChatTurn:
     recalled: RecallResult
     latency_ms: float
     events: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ImportItem:
+    """One memory of an export file (`everstate.memories.v1`), validated on its own so a bad item
+    fails alone instead of rejecting the whole file."""
+
+    scope: str
+    scope_id: str | None
+    key: str
+    content: str
+    kind: MemoryKind
+    confidence: float
+
+    @classmethod
+    def parse(cls, raw: Mapping[str, Any]) -> "ImportItem":
+        if not isinstance(raw, Mapping):
+            raise ValueError("each memory must be an object")
+        key = str(raw.get("key") or "").strip()
+        content = " ".join(str(raw.get("content") or "").split())
+        if not key or len(key) > 200:
+            raise ValueError("key is required (at most 200 characters)")
+        if not content or len(content) > 4000:
+            raise ValueError("content is required (at most 4000 characters)")
+        try:
+            kind = MemoryKind(raw.get("kind") or MemoryKind.FACT.value)
+        except ValueError:
+            raise ValueError(f"unknown kind {raw.get('kind')!r}; use one of {[k.value for k in MemoryKind]}") from None
+        try:
+            confidence = float(raw.get("confidence", 1.0))
+        except (TypeError, ValueError):
+            raise ValueError("confidence must be a number between 0 and 1") from None
+        if not 0.0 <= confidence <= 1.0:
+            raise ValueError("confidence must be a number between 0 and 1")
+        scope_id = raw.get("scope_id")
+        return cls(scope=str(raw.get("scope") or "user"), scope_id=str(scope_id) if scope_id else None, key=key,
+                   content=content, kind=kind, confidence=confidence)
 
 
 class MemoryService:
@@ -149,6 +187,42 @@ class MemoryService:
             source=source, status=decision.status or MemoryStatus.PROPOSED)
         return memory, decision
 
+    async def import_memories(self, items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Write the memories of an export file, item by item, so the import is safe to retry.
+
+        * An invalid or forbidden item is reported in `errors` (with its index) and skipped.
+        * An item already present is counted as `unchanged`, not written again: an identical
+          ACTIVE memory for ACTIVE writes; an identical ACTIVE memory or pending proposal for
+          proposals (so re-importing a file does not queue every proposal twice).
+        * An infrastructure failure (embedder or store unavailable) stops the import at that item.
+          `stopped` names it; everything before it is committed, so retrying the whole file
+          imports only what is missing.
+        """
+        out: dict[str, Any] = {"active": 0, "proposed": 0, "unchanged": 0, "errors": [], "stopped": None}
+        for i, raw in enumerate(items):
+            try:
+                item = ImportItem.parse(raw)
+                scope = self.scope(item.scope, item.scope_id)
+                decision = await self.check(Action.WRITE, scope)
+                status = decision.status or MemoryStatus.PROPOSED
+                if await self._already_present(scope, item, status):
+                    out["unchanged"] += 1
+                    continue
+                await self.remember(scope=scope, key=item.key, content=item.content, kind=item.kind,
+                                    confidence=item.confidence, source="import")
+                out["proposed" if status is MemoryStatus.PROPOSED else "active"] += 1
+            except (Forbidden, ValueError) as exc:
+                out["errors"].append({"index": i, "error": str(exc)})
+            except Exception as exc:  # noqa: BLE001 - infrastructure: stop, report progress, let the caller retry
+                out["stopped"] = {"index": i, "error": f"{type(exc).__name__}: {exc}"[:300]}
+                break
+        return out
+
+    async def _already_present(self, scope: Scope, item: "ImportItem", status: MemoryStatus) -> bool:
+        statuses = [MemoryStatus.ACTIVE] if status is MemoryStatus.ACTIVE else [MemoryStatus.ACTIVE, MemoryStatus.PROPOSED]
+        rows = await self.es.rt.store.find(self.tenant, scopes=[scope], key=item.key, statuses=statuses, limit=200)
+        return any(m.kind is item.kind and m.content == item.content for m in rows)
+
     async def recall(self, query: str, *, k: int | None = None, teams: Sequence[str] | None = None,
                      agents: Sequence[str] | None = None, session: str | None = None, include_org: bool = True,
                      kinds: Sequence[MemoryKind] | None = None) -> RecallResult:
@@ -217,9 +291,17 @@ class MemoryService:
                                      **payload)
 
     async def import_transcript(self, *, session: str, content: str, fmt: Format = "auto") -> tuple[int, str]:
+        """Append a transcript's turns to a session. Safe to retry: every turn carries the import's
+        id (a hash of the content) and its position, and turns already stored by an earlier attempt
+        of the same import are skipped. Returns (turns in the transcript, detected format)."""
         turns, detected = parse(content, fmt)
-        for t in turns:
-            await self.observe(t.text, session=session, role=t.role, source="import")
+        import_id = hashlib.sha256(f"{detected}\n{content.strip()}".encode()).hexdigest()[:16]
+        stored = await self.es.rt.events.read(self.tenant, kinds=["observation"], actor=self.email,
+                                              session_id=self.principal.session_key(session), limit=50_000)
+        done = {e.payload.get("turn") for e in stored if e.payload.get("import_id") == import_id}
+        for n, t in enumerate(turns):
+            if n not in done:
+                await self.observe(t.text, session=session, role=t.role, source="import", import_id=import_id, turn=n)
         return len(turns), detected
 
     async def sessions(self, limit: int = 100) -> list[dict[str, Any]]:

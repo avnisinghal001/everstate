@@ -31,9 +31,10 @@ import logging
 import math
 import time
 import uuid
+from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
-from everstate.config import Settings
+from everstate.config import Settings, min_similarity_for
 from everstate.container import build_runtime
 from everstate.domain.checkpoint import CHECKPOINT_KIND, Checkpoint, checkpoint_id, claim, commit, release
 from everstate.domain import (
@@ -49,6 +50,10 @@ from everstate.ports import IndexEntry
 from everstate.runtime import Runtime, dumps
 
 log = logging.getLogger("everstate.engine")
+
+
+def _ms_since(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 3)
 
 
 class Everstate:
@@ -92,15 +97,21 @@ class Everstate:
         return await self.rt.health()
 
     def describe(self) -> dict[str, Any]:
+        floor, source = min_similarity_for(self.rt.embedder.model_id, self.rt.settings.recall.min_similarity)
         return {
             "adapters": self.rt.settings.describe(),
             "ephemeral": self.rt.settings.ephemeral_ports(),
+            "non_durable": self.rt.settings.non_durable_ports(),
+            "stand_ins": self.rt.settings.stand_in_ports(),
             "embedding": {"model": self.rt.embedder.model_id, "dimensions": self.rt.embedder.dimensions},
             "llm": self.rt.llm.model_id,
             "pipelines": [p.describe() for p in (self._remember, self._recall, self._consolidate)],
             "consolidation_prompt": SYSTEM_PROMPT,
-            "recall_weights": self.rt.settings.recall.model_dump(
-                include={"w_similarity", "w_recency", "w_confidence", "w_utility", "half_life_days", "min_similarity"}),
+            "recall_weights": {
+                **self.rt.settings.recall.model_dump(
+                    include={"w_similarity", "w_recency", "w_confidence", "w_utility", "half_life_days"}),
+                "min_similarity": floor, "min_similarity_source": source,
+            },
         }
 
     # ------------------------------------------------------------------ helpers
@@ -185,23 +196,38 @@ class Everstate:
         min_similarity: float = 0.0,
         use_cache: bool = True,
     ) -> RecallResult:
+        # latency_ms is the whole call up to the audit append: cache lookup, validation of a hit,
+        # the pipeline and the cache write. stages_ms holds only work done by *this* call, so a
+        # cache hit never reports the timings of the computation that filled the entry.
         started = time.perf_counter()
         query = RecallQuery(tenant_id=tenant_id, text=text, scopes=tuple(scopes), k=k or self.rt.settings.recall.k,
                             kinds=tuple(kinds) if kinds else None, min_similarity=min_similarity)
-        cache_key = await self._recall_cache_key(query) if use_cache else None
-        if cache_key and (raw := await self.rt.cache.get(cache_key)):
-            cached = self._from_cache(query, raw, started)
-            if await self._cache_still_valid(cached):
-                return cached
+        stages: dict[str, float] = {}
+        cache_key = None
+        if use_cache:
+            cache_key = await self._recall_cache_key(query)
+            raw = await self.rt.cache.get(cache_key)
+            stages["cache_lookup"] = _ms_since(started)
+            if raw:
+                validating = time.perf_counter()
+                cached = self._from_cache(query, raw)
+                valid = await self._cache_still_valid(cached)
+                stages["cache_validate"] = _ms_since(validating)
+                if valid:
+                    return replace(cached, latency_ms=_ms_since(started),
+                                   trace={"stages_ms": stages, "validated": len(cached.memories) + len(cached.suppressed)})
 
         state = await self._recall.run(RecallState(query=query, rt=self.rt))
+        stages.update(state.trace)
         result = RecallResult(
             query=query, memories=tuple(state.scored), suppressed=tuple(state.suppressed),
-            latency_ms=round((time.perf_counter() - started) * 1000, 3),
-            trace={"stages_ms": dict(state.trace), "candidates": len(state.hits), "hydrated": len(state.memories)},
+            trace={"stages_ms": stages, "candidates": len(state.hits), "hydrated": len(state.memories)},
         )
         if cache_key:
+            storing = time.perf_counter()
             await self.rt.cache.set(cache_key, self._to_cache(result), ttl_seconds=self._cache_ttl(result))
+            stages["cache_store"] = _ms_since(storing)
+        result = replace(result, latency_ms=_ms_since(started))
         await self._append(Event(
             tenant_id=tenant_id, kind="recall", actor="system",
             payload={"query_sha": hashlib.sha256(text.encode()).hexdigest()[:16],
@@ -249,19 +275,16 @@ class Everstate:
                           "parts": dict(sm.components)} for sm in result.memories],
             "suppressed": [{"m": s.memory.to_dict(), "winner": s.winner_id, "reason": s.reason}
                            for s in result.suppressed],
-            "trace": dict(result.trace),
         })
 
     @staticmethod
-    def _from_cache(query: RecallQuery, raw: bytes, started: float) -> RecallResult:
+    def _from_cache(query: RecallQuery, raw: bytes) -> RecallResult:
         data = json.loads(raw)
         return RecallResult(
             query=query,
             memories=tuple(ScoredMemory(Memory.from_dict(x["m"]), x["score"], x["sim"], x["parts"]) for x in data["memories"]),
             suppressed=tuple(Suppressed(Memory.from_dict(x["m"]), x["winner"], x["reason"]) for x in data["suppressed"]),
-            latency_ms=round((time.perf_counter() - started) * 1000, 3),
             cache_hit=True,
-            trace=data.get("trace", {}),
         )
 
     # ------------------------------------------------------------------ learning loop

@@ -123,17 +123,10 @@ class ResearchBody(BaseModel):
     question: str = Field(..., min_length=3, max_length=1000)
 
 
-class MemoryImport(BaseModel):
-    scope: ScopeName = "user"
-    scope_id: str | None = None
-    key: str = Field(..., min_length=1, max_length=200)
-    content: str = Field(..., min_length=1, max_length=4000)
-    kind: MemoryKind = MemoryKind.FACT
-    confidence: float = Field(1.0, ge=0, le=1)
-
-
 class ImportBody(BaseModel):
-    memories: list[MemoryImport] = Field(..., min_length=1, max_length=1000)
+    # Items are validated one by one (MemoryService.import_memories), so one bad item is reported
+    # with its index instead of rejecting the file.
+    memories: list[Any] = Field(..., min_length=1, max_length=1000)
 
 
 class TeamBody(BaseModel):
@@ -240,17 +233,7 @@ async def export(request: Request) -> Any:
 
 @router.post("/import")
 async def import_memories(body: ImportBody, request: Request) -> Any:
-    svc = service(request)
-    out = {"active": 0, "proposed": 0, "errors": []}
-    for i, item in enumerate(body.memories):
-        try:
-            m, decision = await svc.remember(scope=svc.scope(item.scope, item.scope_id), key=item.key,
-                                             content=item.content, kind=item.kind, confidence=item.confidence,
-                                             source="import")
-            out["proposed" if decision.status is MemoryStatus.PROPOSED else "active"] += 1
-        except (Forbidden, ValueError) as exc:
-            out["errors"].append({"index": i, "error": str(exc)})
-    return out
+    return await service(request).import_memories(body.memories)
 
 
 # ---------------------------------------------------------------- review queue

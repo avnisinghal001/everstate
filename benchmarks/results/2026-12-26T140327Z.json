@@ -1,0 +1,785 @@
+{
+  "timestamp": "2026-12-26T14:03:27Z",
+  "everstate": "2.0.0",
+  "machine": "Darwin arm64 \u00b7 Python 3.14.5",
+  "redis_vectorset_quant": "Q8",
+  "runs": [
+    {
+      "backend": "local",
+      "embedder": "hashing",
+      "embedding_model": "hashing-v1",
+      "dimensions": 768,
+      "index_engine": "exact-bruteforce",
+      "corpus": 240,
+      "remember_per_s": 11747.8,
+      "quality": {
+        "recall@1": 0.15,
+        "recall@1_ci95": [
+          0.071,
+          0.291
+        ],
+        "recall@5": 0.15,
+        "recall@5_ci95": [
+          0.071,
+          0.291
+        ],
+        "mrr": 0.15,
+        "n": 40,
+        "misses": [
+          {
+            "key": "diet",
+            "got": [
+              "d55"
+            ]
+          },
+          {
+            "key": "commute",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "pet",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "home_city",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "allergy",
+            "got": [
+              "notifications"
+            ]
+          },
+          {
+            "key": "birthday",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "languages_spoken",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "hobby",
+            "got": [
+              "diet"
+            ]
+          },
+          {
+            "key": "coffee",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "meeting_time",
+            "got": [
+              "pronouns"
+            ]
+          }
+        ]
+      },
+      "latency": {
+        "query_embed_ms": {
+          "p50": 0.053,
+          "p95": 0.089
+        },
+        "recall_cold_ms": {
+          "p50": 6.549,
+          "p95": 6.998,
+          "p99": 7.129
+        },
+        "recall_e2e_ms": {
+          "p50": 6.421,
+          "p95": 7.042
+        },
+        "recall_warm_ms": {
+          "p50": 0.043,
+          "p95": 0.085,
+          "p99": 0.106
+        }
+      },
+      "relevance": {
+        "floor": 0.1,
+        "floor_source": "default (uncalibrated)",
+        "previous_default_floor": 0.1,
+        "youden": {
+          "floor": 0.26,
+          "youden_j": 0.065,
+          "answerable": 48,
+          "unanswerable": 56
+        },
+        "sets": {
+          "targets_among_distractors": {
+            "answerable": 40,
+            "unanswerable": 40,
+            "engine": {
+              "answer_returned": 0.15,
+              "answer_returned_ci95": [
+                0.071,
+                0.291
+              ],
+              "answer_at_1": 0.15,
+              "unrelated_per_answerable": 2.98,
+              "unanswerable_empty": 0.175,
+              "unanswerable_empty_ci95": [
+                0.087,
+                0.32
+              ],
+              "memories_per_unanswerable": 2.8
+            },
+            "previous_default": {
+              "answer_returned": 0.15,
+              "unrelated_per_answerable": 2.98,
+              "unanswerable_empty": 0.175,
+              "memories_per_unanswerable": 2.8
+            },
+            "at_youden_floor": {
+              "answer_returned": 0.0,
+              "unrelated_per_answerable": 0.0,
+              "unanswerable_empty": 0.975,
+              "memories_per_unanswerable": 0.03
+            }
+          },
+          "profile": {
+            "answerable": 8,
+            "unanswerable": 16,
+            "engine": {
+              "answer_returned": 0.5,
+              "answer_returned_ci95": [
+                0.215,
+                0.785
+              ],
+              "answer_at_1": 0.5,
+              "unrelated_per_answerable": 0.0,
+              "unanswerable_empty": 0.938,
+              "unanswerable_empty_ci95": [
+                0.717,
+                0.989
+              ],
+              "memories_per_unanswerable": 0.06
+            },
+            "previous_default": {
+              "answer_returned": 0.5,
+              "unrelated_per_answerable": 0.0,
+              "unanswerable_empty": 0.938,
+              "memories_per_unanswerable": 0.06
+            },
+            "at_youden_floor": {
+              "answer_returned": 0.5,
+              "unrelated_per_answerable": 0.0,
+              "unanswerable_empty": 1.0,
+              "memories_per_unanswerable": 0.0
+            }
+          }
+        }
+      },
+      "precedence": {
+        "accuracy": 1.0,
+        "cases": 3
+      },
+      "consolidation": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "fabricated_accepted": [],
+        "candidates": 8
+      },
+      "concurrency": {
+        "writers": 40,
+        "replicas": 1,
+        "versions": 40,
+        "active": 1,
+        "writes_per_s": 8609.7
+      }
+    },
+    {
+      "backend": "redis",
+      "embedder": "hashing",
+      "embedding_model": "hashing-v1",
+      "dimensions": 768,
+      "index_engine": "query_engine",
+      "corpus": 240,
+      "remember_per_s": 777.1,
+      "quality": {
+        "recall@1": 0.15,
+        "recall@1_ci95": [
+          0.071,
+          0.291
+        ],
+        "recall@5": 0.15,
+        "recall@5_ci95": [
+          0.071,
+          0.291
+        ],
+        "mrr": 0.15,
+        "n": 40,
+        "misses": [
+          {
+            "key": "diet",
+            "got": [
+              "d55"
+            ]
+          },
+          {
+            "key": "commute",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "pet",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "home_city",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "allergy",
+            "got": [
+              "notifications"
+            ]
+          },
+          {
+            "key": "birthday",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "languages_spoken",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "hobby",
+            "got": [
+              "diet"
+            ]
+          },
+          {
+            "key": "coffee",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "meeting_time",
+            "got": [
+              "pronouns"
+            ]
+          }
+        ]
+      },
+      "latency": {
+        "query_embed_ms": {
+          "p50": 0.058,
+          "p95": 0.091
+        },
+        "recall_cold_ms": {
+          "p50": 2.638,
+          "p95": 5.125,
+          "p99": 5.265
+        },
+        "recall_e2e_ms": {
+          "p50": 3.013,
+          "p95": 5.321
+        },
+        "recall_warm_ms": {
+          "p50": 1.071,
+          "p95": 1.797,
+          "p99": 2.629
+        }
+      },
+      "relevance": {
+        "floor": 0.1,
+        "floor_source": "default (uncalibrated)",
+        "previous_default_floor": 0.1,
+        "youden": {
+          "floor": 0.26,
+          "youden_j": 0.065,
+          "answerable": 48,
+          "unanswerable": 56
+        },
+        "sets": {
+          "targets_among_distractors": {
+            "answerable": 40,
+            "unanswerable": 40,
+            "engine": {
+              "answer_returned": 0.15,
+              "answer_returned_ci95": [
+                0.071,
+                0.291
+              ],
+              "answer_at_1": 0.15,
+              "unrelated_per_answerable": 2.98,
+              "unanswerable_empty": 0.175,
+              "unanswerable_empty_ci95": [
+                0.087,
+                0.32
+              ],
+              "memories_per_unanswerable": 2.8
+            },
+            "previous_default": {
+              "answer_returned": 0.15,
+              "unrelated_per_answerable": 2.98,
+              "unanswerable_empty": 0.175,
+              "memories_per_unanswerable": 2.8
+            },
+            "at_youden_floor": {
+              "answer_returned": 0.0,
+              "unrelated_per_answerable": 0.0,
+              "unanswerable_empty": 0.975,
+              "memories_per_unanswerable": 0.03
+            }
+          },
+          "profile": {
+            "answerable": 8,
+            "unanswerable": 16,
+            "engine": {
+              "answer_returned": 0.5,
+              "answer_returned_ci95": [
+                0.215,
+                0.785
+              ],
+              "answer_at_1": 0.5,
+              "unrelated_per_answerable": 0.0,
+              "unanswerable_empty": 0.938,
+              "unanswerable_empty_ci95": [
+                0.717,
+                0.989
+              ],
+              "memories_per_unanswerable": 0.06
+            },
+            "previous_default": {
+              "answer_returned": 0.5,
+              "unrelated_per_answerable": 0.0,
+              "unanswerable_empty": 0.938,
+              "memories_per_unanswerable": 0.06
+            },
+            "at_youden_floor": {
+              "answer_returned": 0.5,
+              "unrelated_per_answerable": 0.0,
+              "unanswerable_empty": 1.0,
+              "memories_per_unanswerable": 0.0
+            }
+          }
+        }
+      },
+      "precedence": {
+        "accuracy": 1.0,
+        "cases": 3
+      },
+      "consolidation": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "fabricated_accepted": [],
+        "candidates": 8
+      },
+      "concurrency": {
+        "writers": 40,
+        "replicas": 4,
+        "versions": 40,
+        "active": 1,
+        "writes_per_s": 123.9
+      }
+    },
+    {
+      "backend": "local",
+      "embedder": "ollama",
+      "embedding_model": "embeddinggemma",
+      "dimensions": 768,
+      "index_engine": "exact-bruteforce",
+      "corpus": 240,
+      "remember_per_s": 0.6,
+      "quality": {
+        "recall@1": 0.675,
+        "recall@1_ci95": [
+          0.52,
+          0.799
+        ],
+        "recall@5": 0.775,
+        "recall@5_ci95": [
+          0.625,
+          0.877
+        ],
+        "mrr": 0.721,
+        "n": 40,
+        "misses": [
+          {
+            "key": "diet",
+            "got": []
+          },
+          {
+            "key": "languages_spoken",
+            "got": []
+          },
+          {
+            "key": "meeting_time",
+            "got": [
+              "oncall"
+            ]
+          },
+          {
+            "key": "language",
+            "got": [
+              "d52"
+            ]
+          },
+          {
+            "key": "notifications",
+            "got": [
+              "deploy_freeze"
+            ]
+          },
+          {
+            "key": "summary_length",
+            "got": []
+          },
+          {
+            "key": "timezone",
+            "got": [
+              "oncall"
+            ]
+          },
+          {
+            "key": "deploy_freeze",
+            "got": [
+              "release"
+            ]
+          },
+          {
+            "key": "secrets",
+            "got": [
+              "tests"
+            ]
+          },
+          {
+            "key": "incident",
+            "got": [
+              "d147"
+            ]
+          }
+        ]
+      },
+      "latency": {
+        "query_embed_ms": {
+          "p50": 1744.24,
+          "p95": 2356.914
+        },
+        "recall_cold_ms": {
+          "p50": 8.311,
+          "p95": 10.328,
+          "p99": 13.729
+        },
+        "recall_e2e_ms": {
+          "p50": 1753.189,
+          "p95": 2365.733
+        },
+        "recall_warm_ms": {
+          "p50": 0.047,
+          "p95": 0.114,
+          "p99": 0.175
+        }
+      },
+      "relevance": {
+        "floor": 0.32,
+        "floor_source": "calibrated",
+        "previous_default_floor": 0.1,
+        "youden": {
+          "floor": 0.32,
+          "youden_j": 0.637,
+          "answerable": 48,
+          "unanswerable": 56
+        },
+        "sets": {
+          "targets_among_distractors": {
+            "answerable": 40,
+            "unanswerable": 40,
+            "engine": {
+              "answer_returned": 0.775,
+              "answer_returned_ci95": [
+                0.625,
+                0.877
+              ],
+              "answer_at_1": 0.675,
+              "unrelated_per_answerable": 1.62,
+              "unanswerable_empty": 0.8,
+              "unanswerable_empty_ci95": [
+                0.652,
+                0.895
+              ],
+              "memories_per_unanswerable": 0.42
+            },
+            "previous_default": {
+              "answer_returned": 0.9,
+              "unrelated_per_answerable": 7.1,
+              "unanswerable_empty": 0.0,
+              "memories_per_unanswerable": 7.7
+            },
+            "at_youden_floor": {
+              "answer_returned": 0.775,
+              "unrelated_per_answerable": 1.62,
+              "unanswerable_empty": 0.8,
+              "memories_per_unanswerable": 0.42
+            }
+          },
+          "profile": {
+            "answerable": 8,
+            "unanswerable": 16,
+            "engine": {
+              "answer_returned": 1.0,
+              "answer_returned_ci95": [
+                0.676,
+                1.0
+              ],
+              "answer_at_1": 1.0,
+              "unrelated_per_answerable": 0.25,
+              "unanswerable_empty": 0.812,
+              "unanswerable_empty_ci95": [
+                0.57,
+                0.934
+              ],
+              "memories_per_unanswerable": 0.31
+            },
+            "previous_default": {
+              "answer_returned": 1.0,
+              "unrelated_per_answerable": 6.25,
+              "unanswerable_empty": 0.0,
+              "memories_per_unanswerable": 7.19
+            },
+            "at_youden_floor": {
+              "answer_returned": 1.0,
+              "unrelated_per_answerable": 0.25,
+              "unanswerable_empty": 0.812,
+              "memories_per_unanswerable": 0.31
+            }
+          }
+        }
+      },
+      "precedence": {
+        "accuracy": 1.0,
+        "cases": 3
+      },
+      "consolidation": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "fabricated_accepted": [],
+        "candidates": 8
+      },
+      "concurrency": {
+        "writers": 40,
+        "replicas": 1,
+        "versions": 40,
+        "active": 1,
+        "writes_per_s": 3204.0
+      }
+    },
+    {
+      "backend": "redis",
+      "embedder": "ollama",
+      "embedding_model": "embeddinggemma",
+      "dimensions": 768,
+      "index_engine": "query_engine",
+      "corpus": 240,
+      "remember_per_s": 0.6,
+      "quality": {
+        "recall@1": 0.675,
+        "recall@1_ci95": [
+          0.52,
+          0.799
+        ],
+        "recall@5": 0.775,
+        "recall@5_ci95": [
+          0.625,
+          0.877
+        ],
+        "mrr": 0.721,
+        "n": 40,
+        "misses": [
+          {
+            "key": "diet",
+            "got": []
+          },
+          {
+            "key": "languages_spoken",
+            "got": []
+          },
+          {
+            "key": "meeting_time",
+            "got": [
+              "oncall"
+            ]
+          },
+          {
+            "key": "language",
+            "got": [
+              "d52"
+            ]
+          },
+          {
+            "key": "notifications",
+            "got": [
+              "deploy_freeze"
+            ]
+          },
+          {
+            "key": "summary_length",
+            "got": []
+          },
+          {
+            "key": "timezone",
+            "got": [
+              "oncall"
+            ]
+          },
+          {
+            "key": "deploy_freeze",
+            "got": [
+              "release"
+            ]
+          },
+          {
+            "key": "secrets",
+            "got": [
+              "tests"
+            ]
+          },
+          {
+            "key": "incident",
+            "got": [
+              "d147"
+            ]
+          }
+        ]
+      },
+      "latency": {
+        "query_embed_ms": {
+          "p50": 1399.96,
+          "p95": 2754.533
+        },
+        "recall_cold_ms": {
+          "p50": 6.36,
+          "p95": 10.391,
+          "p99": 11.944
+        },
+        "recall_e2e_ms": {
+          "p50": 1407.222,
+          "p95": 2761.168
+        },
+        "recall_warm_ms": {
+          "p50": 2.142,
+          "p95": 5.796,
+          "p99": 9.557
+        }
+      },
+      "relevance": {
+        "floor": 0.32,
+        "floor_source": "calibrated",
+        "previous_default_floor": 0.1,
+        "youden": {
+          "floor": 0.32,
+          "youden_j": 0.637,
+          "answerable": 48,
+          "unanswerable": 56
+        },
+        "sets": {
+          "targets_among_distractors": {
+            "answerable": 40,
+            "unanswerable": 40,
+            "engine": {
+              "answer_returned": 0.775,
+              "answer_returned_ci95": [
+                0.625,
+                0.877
+              ],
+              "answer_at_1": 0.675,
+              "unrelated_per_answerable": 1.62,
+              "unanswerable_empty": 0.8,
+              "unanswerable_empty_ci95": [
+                0.652,
+                0.895
+              ],
+              "memories_per_unanswerable": 0.42
+            },
+            "previous_default": {
+              "answer_returned": 0.9,
+              "unrelated_per_answerable": 7.1,
+              "unanswerable_empty": 0.0,
+              "memories_per_unanswerable": 7.7
+            },
+            "at_youden_floor": {
+              "answer_returned": 0.775,
+              "unrelated_per_answerable": 1.62,
+              "unanswerable_empty": 0.8,
+              "memories_per_unanswerable": 0.42
+            }
+          },
+          "profile": {
+            "answerable": 8,
+            "unanswerable": 16,
+            "engine": {
+              "answer_returned": 1.0,
+              "answer_returned_ci95": [
+                0.676,
+                1.0
+              ],
+              "answer_at_1": 1.0,
+              "unrelated_per_answerable": 0.25,
+              "unanswerable_empty": 0.812,
+              "unanswerable_empty_ci95": [
+                0.57,
+                0.934
+              ],
+              "memories_per_unanswerable": 0.31
+            },
+            "previous_default": {
+              "answer_returned": 1.0,
+              "unrelated_per_answerable": 6.25,
+              "unanswerable_empty": 0.0,
+              "memories_per_unanswerable": 7.19
+            },
+            "at_youden_floor": {
+              "answer_returned": 1.0,
+              "unrelated_per_answerable": 0.25,
+              "unanswerable_empty": 0.812,
+              "memories_per_unanswerable": 0.31
+            }
+          }
+        }
+      },
+      "precedence": {
+        "accuracy": 1.0,
+        "cases": 3
+      },
+      "consolidation": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "fabricated_accepted": [],
+        "candidates": 8
+      },
+      "concurrency": {
+        "writers": 40,
+        "replicas": 4,
+        "versions": 40,
+        "active": 1,
+        "writes_per_s": 76.5
+      }
+    }
+  ],
+  "scaling": []
+}

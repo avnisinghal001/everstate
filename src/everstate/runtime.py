@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-from everstate.config import Settings
+from everstate.config import Settings, min_similarity_for
 from everstate.ports import LLM, PORT_NAMES, Cache, Directory, Embedder, EventLog, MemoryStore, Researcher, VectorIndex
 from everstate.registry import BuildContext
 
@@ -28,6 +28,11 @@ class Runtime:
     researcher: Researcher
     ctx: BuildContext
     invalidation_failures: int = field(default=0)
+
+    @property
+    def min_similarity(self) -> float:
+        """The relevance floor recall applies for the active embedding model."""
+        return min_similarity_for(self.embedder.model_id, self.settings.recall.min_similarity)[0]
 
     # ------------------------------------------------------------ cache generations
     # Every write replaces the tenant's generation token; recall cache keys embed it, so all

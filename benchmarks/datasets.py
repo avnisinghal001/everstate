@@ -2,6 +2,9 @@
 
 TARGETS   40 hand-written memories, each with a paraphrased question written to share as
           few content words as possible with the memory. Retrieval must work by meaning.
+NEGATIVES 40 questions nothing in memory answers (28 about the same person/workplace, 12 off-topic):
+          recall should return nothing.
+PROFILE  8 consolidation-style memories with first-person questions, plus 16 PROFILE_NEGATIVES.
 distractors(n)  combinatorial, realistic-looking org facts that compete for the same
           vocabulary (people, teams, services, languages, schedules).
 PRECEDENCE  guardrail-vs-preference conflicts with the expected winner.
@@ -54,6 +57,72 @@ TARGETS: list[tuple[str, str, str, str]] = [
     ("team_owner", "fact", "The payments team owns the billing and invoicing services.", "Who do I ask about a wrong invoice?"),
     ("budget", "fact", "The infra cloud budget for this quarter is 40,000 dollars.", "How much can we spend on GCP this quarter?"),
     ("customer", "fact", "Northwind is our largest customer and has a 99.95% uptime SLA.", "Which client has the strictest availability promise?"),
+]
+
+# Questions no memory in TARGETS or distractors() answers. Recall should return nothing for them.
+# "near" ones ask about the same person or workplace as TARGETS (the hard case: a blood-group
+# question must not surface the pet memory); "far" ones are off-topic.
+NEGATIVES: list[tuple[str, str]] = [
+    ("near", "What is Ada's blood group?"),
+    ("near", "What car does she drive?"),
+    ("near", "What is her favourite film?"),
+    ("near", "Which university did she study at?"),
+    ("near", "How tall is she?"),
+    ("near", "Is she married?"),
+    ("near", "What is her shoe size?"),
+    ("near", "Does she have any siblings?"),
+    ("near", "Which football club does she support?"),
+    ("near", "Which phone does she use?"),
+    ("near", "What is her home address?"),
+    ("near", "Does she wear glasses?"),
+    ("near", "What is her favourite book?"),
+    ("near", "Has she ever run a marathon?"),
+    ("near", "Which political party does she vote for?"),
+    ("near", "How much does she earn?"),
+    ("near", "What is the Wi-Fi password for the guest network?"),
+    ("near", "When is the company holiday party?"),
+    ("near", "Who is the CEO?"),
+    ("near", "What is our parental leave policy?"),
+    ("near", "Which office has free parking?"),
+    ("near", "What is the dress code at work?"),
+    ("near", "How many employees does the company have?"),
+    ("near", "Which CI system builds our pull requests?"),
+    ("near", "What is the street address of the office?"),
+    ("near", "Who is the company's lawyer?"),
+    ("near", "What colour is the company logo?"),
+    ("near", "What is the stock price today?"),
+    ("far", "What is the capital of Australia?"),
+    ("far", "How do I bake sourdough bread?"),
+    ("far", "Who won the football World Cup in 2018?"),
+    ("far", "What will the weather be tomorrow?"),
+    ("far", "Explain quantum entanglement simply."),
+    ("far", "How many calories are in a banana?"),
+    ("far", "Recommend a good science fiction novel."),
+    ("far", "What is the boiling point of water at sea level?"),
+    ("far", "Translate good morning into French."),
+    ("far", "How do I change a flat car tyre?"),
+    ("far", "What is the square root of 144?"),
+    ("far", "Who painted the Mona Lisa?"),
+]
+
+# The dashboard workflow's shape: memories phrased the way consolidation writes them, asked
+# about in the first person. (key, memory, question). PROFILE_NEGATIVES ask about things the
+# profile does not contain, e.g. a blood-group question must not return the pet memory.
+PROFILE: list[tuple[str, str, str]] = [
+    ("name", "The user's name is Ada.", "What is my name?"),
+    ("pet", "The user has a grey cat named Pixel.", "What is my cat called?"),
+    ("language", "The user's favorite programming language is Python.", "Which programming language do I like most?"),
+    ("timezone", "The user's timezone is UTC.", "What time zone am I in?"),
+    ("drink", "The user prefers green tea over coffee.", "What do I like to drink?"),
+    ("job", "The user works as a staff platform engineer.", "What is my job?"),
+    ("home_city", "The user lives in Lisbon.", "Which city do I live in?"),
+    ("allergy", "The user is allergic to peanuts.", "Am I allergic to anything?"),
+]
+PROFILE_NEGATIVES: list[str] = [
+    "What is my blood group?", "What car do I drive?", "What is my favourite film?", "How tall am I?",
+    "Am I married?", "What is my shoe size?", "Which university did I attend?", "What phone do I use?",
+    "Do I have any siblings?", "What is my salary?", "Which football team do I support?", "What is my passport number?",
+    "Do I wear glasses?", "What did I eat for breakfast today?", "What is my favourite colour?", "Where was I born?",
 ]
 
 _PEOPLE = ["Bao", "Chidi", "Dana", "Emeka", "Farah", "Goran", "Hana", "Ivo", "Jun", "Kira", "Lena", "Mateo", "Nia", "Omar",

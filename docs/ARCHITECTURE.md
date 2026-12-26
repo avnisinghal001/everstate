@@ -126,6 +126,19 @@ cache hit.
 still go through `index`, `invalidate` and `emit` before the error is raised to the caller. A failed
 `memory.written` audit append is logged and never turns a committed write into a reported failure.
 
+**Imports are retry-safe.** `POST /api/v2/import` (`MemoryService.import_memories`) handles each item on its own:
+- An invalid or forbidden item is reported with its index in `errors`; the file is not rejected as a whole.
+- An item already present is counted as `unchanged`, not written again. For a direct write that means an identical
+  ACTIVE memory. For a proposal it means an identical ACTIVE memory or pending proposal, so a re-import does not
+  queue a second copy of every proposal.
+- An infrastructure failure (embedder or store unavailable) stops the request at that item and is returned in
+  `stopped`. Everything before it is committed, so retrying the whole file imports only what is missing.
+
+The dashboard sends 25 memories per request and shows progress, so no request runs long enough to hit a proxy
+timeout. Transcript imports tag every turn with the import's content hash and position, and a retry skips the
+turns an earlier attempt already stored. That check is not atomic: two concurrent imports of the same transcript
+can still both write.
+
 ## Read path
 
 ```
@@ -139,6 +152,24 @@ Arbitration groups candidates by key:
 - everything else lets the narrowest scope win.
 
 Losers come back as `suppressed`, with the reason.
+
+**Relevance floor.** `score` drops every candidate whose cosine similarity is below a floor, so an
+unanswerable question returns nothing instead of the k least-irrelevant memories. Similarity scales
+differ widely between embedding models, so the floor is calibrated per model family
+(`config.CALIBRATED_MIN_SIMILARITY`): it is the threshold that maximises Youden's J (answers kept plus
+unanswerable questions left empty) on the benchmark's 48 answerable and 56 unanswerable questions.
+For EmbeddingGemma it is 0.32: 83% of answers are kept and 82% of unanswerable questions return
+nothing (the previous global 0.1 kept 100% but left only 2% empty). The 17% it loses are indirect
+questions whose answer needs inference (a steakhouse question against "Ada is vegetarian", cosine 0.25).
+A bi-encoder cannot separate those from near-miss unanswerable questions. Models without an entry
+(Vertex `gemini-embedding-001`, OpenAI-compatible) keep the permissive 0.1 until someone calibrates
+them with `python -m benchmarks.run --suites relevance`. `EVERSTATE_RECALL_MIN_SIMILARITY` overrides
+the floor. The System page shows the effective floor and its source.
+
+**Timings.** `latency_ms` covers the whole call up to the audit append. `trace.stages_ms` lists only work
+done by that call. A computed recall reports `cache_lookup`, the six pipeline stages and `cache_store`.
+A cache hit reports `cache_lookup` and `cache_validate` (the store re-check below), never the timings
+of the computation that filled the entry.
 
 On Spanner, `exact` mode runs `COSINE_DISTANCE` through the covering
 `EverstateMemoriesByScope(TenantId, ScopeKey, Status) STORING (Kind, Embedding, …)` index.
@@ -211,6 +242,15 @@ Retention:
 `Settings.check_deployable()` refuses to start on Cloud Run (`K_SERVICE` set) with any in-process
 or stand-in adapter unless `EVERSTATE_ALLOW_EPHEMERAL=true`. This prevents production silently
 running the in-memory profile, which is what happened before (audit OPS-01).
+
+Operators get each of those reasons reported separately, because they mean different things:
+- **Non-durable:** an in-memory store, index, events or directory (`non_durable_ports()`). Data is lost on restart.
+- **Process-local:** an in-memory cache. It holds no data.
+- **Stand-in:** the offline LLM or the hashing embedder (`stand_in_ports()`). Output quality is affected, data is not.
+
+On Redis, the store's health probe also reports the server's persistence settings (`persistence.durable`:
+AOF or RDB `save` schedule; `null` where `CONFIG` is blocked, as on Memorystore). The System page warns
+about data loss only for a non-durable port or a Redis with persistence off.
 
 ## Scaling and limits
 

@@ -51,3 +51,17 @@ def from_float32_bytes(blob: bytes) -> Vector:
 def check_dimensions(vec: Sequence[float], expected: int) -> None:
     if len(vec) != expected:
         raise DimensionMismatch(f"expected {expected}-d vector, got {len(vec)}-d")
+
+
+# Extra time allowed per additional text in one embedding request. A compute-bound local model
+# embeds texts one after another: EmbeddingGemma BF16 on CPU (Ollama in Docker on Apple silicon)
+# measured 0.7-1.0 s per short text and ~1.9 s for ~90 words, and batching did not make it faster.
+# A fixed per-request timeout therefore failed every chunk above ~30 texts and retried it while
+# the model was still computing the abandoned request.
+PER_TEXT_TIMEOUT_SECONDS = 2.0
+
+
+def embed_timeout(base_seconds: float, n_texts: int) -> float:
+    """Timeout for one embedding request of `n_texts`: the configured budget for the first text
+    plus PER_TEXT_TIMEOUT_SECONDS for each further one."""
+    return base_seconds + PER_TEXT_TIMEOUT_SECONDS * max(0, n_texts - 1)

@@ -96,7 +96,8 @@ export interface RecallResponse {
   context: string;
   latency_ms: number;
   cache_hit: boolean;
-  trace: { stages_ms?: Record<string, number>; candidates?: number; hydrated?: number };
+  /** Work done by this call only: a cache hit reports cache_lookup + cache_validate, not the original pipeline. */
+  trace: { stages_ms?: Record<string, number>; candidates?: number; hydrated?: number; validated?: number };
 }
 
 export interface ActivityEvent {
@@ -153,14 +154,30 @@ export interface ApiKey {
   created_at: number;
 }
 
+/** POST /api/v2/import. `stopped` is set when an infrastructure error ended the request early:
+ * items before `stopped.index` were committed, and retrying skips them as `unchanged`. */
+export interface ImportResult {
+  active: number;
+  proposed: number;
+  unchanged: number;
+  errors: Array<{ index: number; error: string }>;
+  stopped: { index: number; error: string } | null;
+}
+
 export interface Describe {
   adapters: Record<string, string>;
+  /** Every port refused on Cloud Run: the union of non_durable, a per-process cache and stand_ins. */
   ephemeral: Record<string, string>;
+  /** Ports whose data is lost when the server restarts. */
+  non_durable: Record<string, string>;
+  /** Model ports served by a stand-in (rule-based LLM, hashing embedder). Data is not affected. */
+  stand_ins: Record<string, string>;
   embedding: { model: string; dimensions: number };
   llm: string;
   pipelines: string[];
   consolidation_prompt: string;
-  recall_weights: Record<string, number>;
+  /** Scoring weights, plus the relevance floor and whether it is calibrated for the embedding model. */
+  recall_weights: Record<string, number> & { min_similarity_source?: string };
 }
 
 export type Health = Record<string, unknown> & { ok: boolean; ephemeral?: Record<string, string> };
