@@ -5,7 +5,12 @@ import { InfraScene } from "./art/InfraScene";
 import { NatureBackdrop } from "./art/Nature";
 import { Pictogram, type PictogramName } from "./art/Pictogram";
 
-const REPO = "https://github.com/your-org/everstate";
+const REPO = "https://github.com/avnisinghal001/everstate";
+const CLONE = "git clone https://github.com/avnisinghal001/everstate.git";
+const RUN = `cd everstate
+make install   # uv + npm dependencies
+make build     # the dashboard bundle
+make api       # http://localhost:8080`;
 
 function useReveal() {
   useEffect(() => {
@@ -31,6 +36,102 @@ function Mark() {
   );
 }
 
+/* ------------------------------------------------------------------ code helpers */
+const TOKENS = /(#[^\n]*)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|\b(from|import|async|await|def|return|with|as|for|in|const)\b/g;
+
+/** Minimal highlighting for the copy-paste snippets: comments, strings and keywords. */
+function highlight(code: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  let last = 0, n = 0;
+  for (const m of code.matchAll(TOKENS)) {
+    const at = m.index ?? 0;
+    if (at > last) out.push(code.slice(last, at));
+    out.push(<span className={m[1] ? "c" : m[2] ? "s" : "k"} key={n++}>{m[0]}</span>);
+    last = at + m[0].length;
+  }
+  if (last < code.length) out.push(code.slice(last));
+  return out;
+}
+
+function CopyButton({ text, label = "copy" }: { text: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button className="copy-btn" type="button" aria-label={`Copy: ${text.split("\n")[0]}`}
+      onClick={() => { navigator.clipboard?.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1400); }}>
+      {copied ? "copied" : label}
+    </button>
+  );
+}
+
+function Terminal({ title, code, plain, wrap }: { title: string; code: string; plain?: boolean; wrap?: boolean }) {
+  return (
+    <div className={`term${wrap ? " term-wrap" : ""}`}>
+      <div className="term-bar"><i /><i /><i /><span>{title}</span><CopyButton text={code} /></div>
+      <pre><code>{plain ? code : highlight(code)}</code></pre>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ hero: how an agent reaches Everstate */
+const ICON = {
+  agent: "M12 3v3M7 7h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-6a3 3 0 0 1 3-3ZM9 12.5v.5M15 12.5v.5M9.5 16h5",
+  mcp: "M9 7V4M15 7V4M7 7h10v4a5 5 0 0 1-10 0V7ZM12 16v4",
+  py: "M8 4h5a3 3 0 0 1 3 3v3H9a3 3 0 0 0-3 3v1H5a2 2 0 0 1-2-2V9a5 5 0 0 1 5-5ZM16 20h-5a3 3 0 0 1-3-3v-3h7a3 3 0 0 0 3-3v-1h1a2 2 0 0 1 2 2v3a5 5 0 0 1-5 5Z",
+  api: "M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14",
+  db: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3ZM4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6",
+};
+
+function Icon({ d, size = 18 }: { d: string; size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"
+      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
+  );
+}
+
+function Wire({ fan }: { fan?: "in" | "out" }) {
+  const paths = fan === "out" ? ["M50 0 C50 55 16.7 45 16.7 100", "M50 0 L50 100", "M50 0 C50 55 83.3 45 83.3 100"]
+    : fan === "in" ? ["M16.7 0 C16.7 55 50 45 50 100", "M50 0 L50 100", "M83.3 0 C83.3 55 50 45 50 100"]
+    : ["M50 0 L50 100"];
+  return (
+    <svg className={`hs-wire ${fan ? "hs-wire-fan" : ""}`} viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+      {paths.map((d) => <path className="base" d={d} vectorEffect="non-scaling-stroke" key={d} />)}
+      {paths.map((d, i) => <path className="flow" d={d} vectorEffect="non-scaling-stroke" style={{ animationDelay: `${-i * 0.45}s` }} key={`${d}f`} />)}
+    </svg>
+  );
+}
+
+function HeroStack() {
+  return (
+    <figure className="hstack" aria-label="Agents reach Everstate through MCP, the Python service or the REST API; the engine runs on pluggable backends">
+      <div className="hs-grid" aria-hidden="true" />
+      <div className="hs-layer hs-agent">
+        <span className="hs-ic"><Icon d={ICON.agent} size={20} /></span>
+        <div><b>Your AI agent</b><span className="hs-chips"><i>Google ADK</i><i>LangGraph</i><i>Plain Python</i><i>Any MCP client</i></span></div>
+      </div>
+      <Wire fan="out" />
+      <div className="hs-row">
+        <div className="hs-tile"><span className="hs-ic"><Icon d={ICON.mcp} /></span><b>MCP server</b><code>5 governed tools</code></div>
+        <div className="hs-tile"><span className="hs-ic"><Icon d={ICON.py} /></span><b>Python</b><code>MemoryService</code></div>
+        <div className="hs-tile"><span className="hs-ic"><Icon d={ICON.api} /></span><b>REST API</b><code>/api/v2 · FastAPI</code></div>
+      </div>
+      <Wire fan="in" />
+      <div className="hs-engine">
+        <div className="hs-engine-head">
+          <svg width="30" height="30" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 2 23.4 8v10L13 24 2.6 18V8Z" fill="#f3f1ea" /><path d="M13 2 23.4 8 13 14 2.6 8Z" fill="var(--clay)" /></svg>
+          <div><b>Everstate memory engine</b><span>scoped · versioned · explainable</span></div>
+          <span className="hs-live" title="What an agent writes is a proposal until a person approves it"><i />governed</span>
+        </div>
+        <ol className="hs-verbs"><li>Remember</li><li>Recall</li><li>Consolidate</li><li>Govern</li><li>Forget</li></ol>
+      </div>
+      <Wire />
+      <div className="hs-layer hs-infra">
+        <span className="hs-ic"><Icon d={ICON.db} size={20} /></span>
+        <div><b>Pluggable backends</b><span className="hs-chips"><i>Redis 8</i><i>Spanner</i><i>Vertex AI</i><i>Qdrant</i><i>Pinecone</i><i>Ollama</i><i>OpenAI-compatible</i></span></div>
+      </div>
+    </figure>
+  );
+}
+
 function Head({ kicker, title, children, stack }: { kicker: string; title: ReactNode; children?: ReactNode; stack?: boolean }) {
   return (
     <div className={`sec-head reveal ${stack ? "stack" : ""}`}>
@@ -45,7 +146,7 @@ const PRINCIPLES: Array<{ key: RegionKey; icon: PictogramName; title: string; br
   { key: "hippocampus", icon: "session", title: "Capture fast, keep briefly", brain: "hippocampus",
     body: "Every session gets short-term working memory under its id. It's cheap to write and expires on its own." },
   { key: "sleep", icon: "dream", title: "Consolidate while idle", brain: "sleep",
-    body: "When a session ends, a Dream cycle turns raw activity into proposed memories. Only evidence quoted verbatim survives." },
+    body: "When a session ends, consolidation turns raw activity into proposed memories. Only evidence quoted verbatim survives." },
   { key: "neocortex", icon: "memory", title: "Store what lasts", brain: "neocortex",
     body: "Approved memories are versioned, scoped and searchable by meaning. New versions supersede old ones; nothing is overwritten." },
   { key: "prefrontal", icon: "rules", title: "Let rules govern behaviour", brain: "prefrontal cortex",
@@ -56,10 +157,112 @@ const PRINCIPLES: Array<{ key: RegionKey; icon: PictogramName; title: string; br
     body: "Working memory decays by TTL. Deletion removes a memory from storage, index and caches, with a receipt." },
 ];
 
+/* Every snippet below was run against the current code (see docs/PROGRESS.md, "Landing site"). */
+const FRAMEWORKS: Array<{ id: string; label: string; note: ReactNode; code: string }> = [
+  { id: "adk", label: "Google ADK",
+    note: "build_agent binds the agent to one verified person. Its save_memory tool only proposes: nothing an agent writes is recalled until that person approves it.",
+    code: `import os
+from everstate import Everstate, MemoryService, principal_for
+from everstate.integrations.adk import build_agent
+
+es = Everstate.from_env()
+ada = MemoryService(es, principal_for("ada@acme.com"))   # the one person this agent acts for
+
+# Tools: recall_memory, and save_memory, which only proposes.
+root_agent = build_agent(ada, model=os.environ["EVERSTATE_LLM_MODEL"])` },
+  { id: "langgraph", label: "LangGraph",
+    note: "memory_tools returns the same two governed tools as plain async functions; wrap them as LangChain tools. Tested with LangChain 1.7 and LangGraph 1.3.",
+    code: `from langchain.agents import create_agent   # LangGraph-based agent (LangChain 1.x)
+from langchain_core.tools import tool
+from everstate import Everstate, MemoryService, principal_for
+from everstate.integrations.adk import memory_tools   # plain async functions, any framework
+
+es = Everstate.from_env()
+ada = MemoryService(es, principal_for("ada@acme.com"))
+tools = [tool(f) for f in memory_tools(ada)]   # recall_memory, save_memory (proposals only)
+
+agent = create_agent("google_genai:<your-model>", tools=tools)   # or any chat model object` },
+  { id: "mcp", label: "MCP client",
+    note: <>Claude Desktop, Cursor or any MCP client. Run the service, create a personal key on the <b>API keys &amp; MCP</b> page, and the server exposes five tools; memories an agent writes become proposals.</>,
+    code: `{
+  "mcpServers": {
+    "everstate": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/everstate",
+               "python", "-m", "everstate.mcp"],
+      "env": {
+        "EVERSTATE_URL": "http://localhost:8080",
+        "EVERSTATE_API_KEY": "es_…"
+      }
+    }
+  }
+}` },
+  { id: "python", label: "Plain Python",
+    note: "No framework. MemoryService authorizes every call for one person; with the default local profile this runs offline, with no cloud account.",
+    code: `import asyncio
+from everstate import Everstate, MemoryService, principal_for
+
+async def main():
+    async with Everstate.from_env() as es:                       # local profile: in memory, offline models
+        ada = MemoryService(es, principal_for("ada@acme.com"))   # every call is authorized as Ada
+        await ada.observe("My favorite language is Go. Never deploy on Fridays.", session="s-1")
+        state = await ada.consolidate(["s-1"])                    # proposals, each quoting the session
+        await ada.promote([p.id for p in state.proposals])        # nothing is recalled until approved
+        hits = await ada.recall("Can I deploy on Friday?")
+        print(hits.context_block())
+
+asyncio.run(main())   # uv run python app.py` },
+  { id: "rest", label: "REST / any language",
+    note: "Any stack that can send HTTP. Locally, sign in with the developer login; in production, use Google sign-in or a personal API key (Authorization: Bearer es_…).",
+    code: `# sign in once (local developer login), then call /api/v2 with the session cookie
+curl -c jar -X POST localhost:8080/api/auth/session \\
+     -H 'content-type: application/json' \\
+     -d '{"idToken":"local-dev-login","email":"ada@acme.com"}'
+
+curl -b jar -X POST localhost:8080/api/v2/memories \\
+     -H 'content-type: application/json' \\
+     -d '{"key":"diet","content":"Ada is vegetarian.","kind":"preference"}'
+
+curl -b jar -X POST localhost:8080/api/v2/recall \\
+     -H 'content-type: application/json' \\
+     -d '{"query":"Is Ada vegetarian?","k":3}'` },
+];
+
+const DEPLOY: Array<{ name: string; tag: string; body: string; code: string }> = [
+  { name: "Docker", tag: "any machine",
+    body: "Dashboard and API on Redis 8 and Ollama with EmbeddingGemma, rule-based stand-in LLM. The bundled Redis keeps no data across restarts.",
+    code: "make simulator              # Redis 8 + Ollama\ndocker compose up console   # :8080" },
+  { name: "Google Cloud Run", tag: "managed",
+    body: "Builds the image from source and deploys the service with the gcp profile. It refuses to start on in-memory adapters.",
+    code: "export GOOGLE_CLOUD_PROJECT=<your-project>\nexport EVERSTATE_LLM_MODEL=<gemini-model-id>\nexport AUTH_ALLOWED_EMAILS=<you@company.com>\nbash scripts/deploy_cloud_run_source.sh" },
+  { name: "Terraform", tag: "infrastructure",
+    body: "Spanner, Cloud Run, the service account and IAM for the gcp profile.",
+    code: "cd terraform\ncp terraform.tfvars.example terraform.tfvars\nterraform init && terraform apply" },
+];
+
+const ROADMAP: Array<{ status: "next" | "planned" | "research"; title: string; body: string }> = [
+  { status: "next", title: "Run the Google Cloud path live",
+    body: "Spanner (including ANN and contention), Vertex AI embeddings and Gemini, Firebase sign-in and several Cloud Run instances are tested against the Spanner emulator and SDK fakes only. Next is a real project." },
+  { status: "next", title: "Re-embed on a model change",
+    body: "Recall only serves memories embedded with the active model, so switching models (even to EmbeddingGemma's faster Q8 build) needs a resumable re-embedding job first." },
+  { status: "next", title: "Answers that need inference",
+    body: "Similarity alone misses about half of indirect questions (a dinner question against a vegetarian preference) without flooding unrelated ones. A reasoning step that reranks borderline matches is the fix we are measuring next." },
+  { status: "planned", title: "Calibrate every embedder",
+    body: "The relevance floor is calibrated and held-out tested for EmbeddingGemma only; Vertex AI and OpenAI-compatible embedders use a permissive default until measured." },
+  { status: "planned", title: "Public benchmarks",
+    body: "LongMemEval and MemoryAgentBench, with long-context and no-memory controls, next to today's synthetic suites." },
+  { status: "planned", title: "Background consolidation",
+    body: "Consolidation runs inside the request today. Long sessions should move to a queue." },
+  { status: "research", title: "Per-tenant adapters",
+    body: "Small LoRA adapters per tenant, only once memory-level learning has measurably plateaued." },
+];
+
 const CODE: Record<string, ReactNode> = {
   Python: (
     <>
-      <span className="k">from</span> everstate <span className="k">import</span> Everstate, Scope{"\n\n"}
+      <span className="k">from</span> everstate <span className="k">import</span> Everstate, Scope{"\n"}
+      org, ada, me = <span className="s">"acme.com"</span>, <span className="s">"ada@acme.com"</span>, Scope.<span className="f">parse</span>(<span className="s">"user:ada@acme.com"</span>){"\n\n"}
+      <span className="c"># the engine API: tenant and actor are explicit (MemoryService adds authorization)</span>{"\n"}
       <span className="k">async with</span> Everstate.<span className="f">from_env</span>() <span className="k">as</span> es:{"\n"}
       {"    "}<span className="c"># awake: capture a session</span>{"\n"}
       {"    "}<span className="k">await</span> es.<span className="f">observe</span>(org, ada, <span className="s">"I don't eat meat. Mornings work best."</span>, session_id=<span className="s">"s-101"</span>){"\n\n"}
@@ -68,7 +271,7 @@ const CODE: Record<string, ReactNode> = {
       {"    "}<span className="k">await</span> es.<span className="f">promote</span>(org, ada, [p.id <span className="k">for</span> p <span className="k">in</span> dream.proposals]){"\n\n"}
       {"    "}<span className="c"># a week later, a different session</span>{"\n"}
       {"    "}hits = <span className="k">await</span> es.<span className="f">recall</span>(org, <span className="s">"plan a team lunch with Ada"</span>,{"\n"}
-      {"                           "}scopes=es.<span className="f">scopes</span>(org=<span className="s">"acme"</span>, user=<span className="s">"ada"</span>)){"\n"}
+      {"                           "}scopes=es.<span className="f">scopes</span>(org=org, user=ada)){"\n"}
       {"    "}prompt = hits.<span className="f">context_block</span>()   <span className="c"># + trace, scores, citations</span>
     </>
   ),
@@ -78,19 +281,20 @@ const CODE: Record<string, ReactNode> = {
       <span className="k">POST</span> /api/v2/recall{"\n"}
       {"{"} <span className="s">"query"</span>: <span className="s">"plan a team lunch with Ada"</span>, <span className="s">"k"</span>: 5 {"}"}{"\n\n"}
       <span className="c">→ 200</span>{"\n"}
-      {"{"} <span className="s">"memories"</span>: [{"{"} <span className="s">"content"</span>: <span className="s">"Ada is vegetarian."</span>,{"\n"}
+      {"{"} <span className="s">"memories"</span>: [{"{"} <span className="s">"memory"</span>: {"{"} <span className="s">"key"</span>: <span className="s">"diet"</span>, <span className="s">"content"</span>: <span className="s">"Ada is vegetarian."</span>, … {"}"},{"\n"}
       {"                 "}<span className="s">"score"</span>: 0.81, <span className="s">"components"</span>: {"{"} <span className="s">"similarity"</span>: 0.74, … {"}"} {"}"}],{"\n"}
-      {"  "}<span className="s">"suppressed"</span>: [{"{"} <span className="s">"reason"</span>: <span className="s">"guardrail@org takes precedence"</span> {"}"}],{"\n"}
-      {"  "}<span className="s">"latency_ms"</span>: 1.3, <span className="s">"trace"</span>: {"{"} <span className="s">"stages_ms"</span>: {"{"} … {"}"} {"}"} {"}"}
+      {"  "}<span className="s">"suppressed"</span>: [{"{"} <span className="s">"key"</span>: <span className="s">"deploy_day"</span>, <span className="s">"reason"</span>: <span className="s">"guardrail@org takes precedence"</span> {"}"}],{"\n"}
+      {"  "}<span className="s">"cache_hit"</span>: false, <span className="s">"trace"</span>: {"{"} <span className="s">"stages_ms"</span>: {"{"} <span className="s">"embed_query"</span>: …, <span className="s">"vector_search"</span>: … {"}"} {"}"} {"}"}
     </>
   ),
   Config: (
     <>
       <span className="c"># pick a profile, override any single port</span>{"\n"}
-      EVERSTATE_PROFILE=<span className="s">gcp</span>          <span className="c"># Spanner + Vertex AI + BigQuery, Memorystore serving</span>{"\n"}
-      EVERSTATE_INDEX=<span className="s">qdrant</span>          <span className="c"># or redis · spanner · pinecone · vertex_vector_search</span>{"\n"}
+      EVERSTATE_PROFILE=<span className="s">gcp</span>          <span className="c"># Spanner system of record + Vertex AI, Redis as cache</span>{"\n"}
+      EVERSTATE_INDEX=<span className="s">qdrant</span>          <span className="c"># or redis · spanner · pinecone · memory</span>{"\n"}
       EVERSTATE_EMBEDDER=<span className="s">vertex</span>       <span className="c"># gemini-embedding-001 · or ollama (EmbeddingGemma)</span>{"\n"}
       EVERSTATE_EMBED_DIMENSIONS=<span className="s">768</span>{"\n"}
+      EVERSTATE_LLM_MODEL=<span className="s">&lt;gemini-model-id&gt;</span>  <span className="c"># required for chat and consolidation on gcp</span>{"\n"}
       EVERSTATE_ADMINS=<span className="s">admin@acme.com</span>  <span className="c"># who may promote shared memories</span>
     </>
   ),
@@ -101,7 +305,8 @@ export default function App() {
   useReveal();
   const [region, setRegion] = useState<RegionKey>("sleep");
   const [tab, setTab] = useState("Python");
-  const [copied, setCopied] = useState(false);
+  const [fw, setFw] = useState(FRAMEWORKS[0].id);
+  const framework = FRAMEWORKS.find((f) => f.id === fw) ?? FRAMEWORKS[0];
 
   return (
     <>
@@ -110,11 +315,12 @@ export default function App() {
           <a className="brand" href="#top"><Mark /><span className="brand-name">Everstate</span></a>
           <nav className="nav-links" aria-label="Sections">
             <a href="#product">Product</a><a href="#principles">Principles</a><a href="#uses">Use cases</a>
-            <a href="#benchmarks">Benchmarks</a><a href="#infrastructure">Infrastructure</a><a href="#developers">Developers</a>
+            <a href="#benchmarks">Benchmarks</a><a href="#get-started">Get started</a><a href="#frameworks">Frameworks</a>
+            <a href="#roadmap">Roadmap</a>
           </nav>
           <div className="nav-cta">
             <a className="btn btn-line btn-sm" href={REPO}>GitHub</a>
-            <a className="btn btn-ink btn-sm" href="#developers">Start building</a>
+            <a className="btn btn-ink btn-sm" href="#get-started">Clone &amp; run</a>
           </div>
         </div>
       </header>
@@ -127,27 +333,23 @@ export default function App() {
             <span className="kicker"><b>●</b>&nbsp; Memory infrastructure for AI agents</span>
             <h1>Agents that remember what <em>matters</em>.</h1>
             <p className="lede">
-              Everstate turns scattered conversations, documents and tool calls into memory your agents can trust:
-              <strong> captured per session, consolidated while idle, governed by your rules,</strong> and recalled in
-              about a millisecond, with the source of every answer.
+              Everstate turns scattered conversations, transcripts and tool calls into memory your agents can trust:
+              <strong> captured per session, consolidated when a session ends, approved by people,</strong> and recalled
+              with the source and score of every answer.
             </p>
             <div className="hero-actions">
-              <a className="btn btn-clay" href="#developers">Start building</a>
-              <a className="btn btn-line" href="#principles">How it thinks</a>
-              <span className="install">
-                pip install everstate
-                <button onClick={() => { navigator.clipboard?.writeText("pip install everstate"); setCopied(true); setTimeout(() => setCopied(false), 1400); }}>
-                  {copied ? "copied" : "copy"}
-                </button>
-              </span>
+              <a className="btn btn-clay" href="#get-started">Clone &amp; run</a>
+              <a className="btn btn-line" href="#frameworks">Use with your framework</a>
+              <span className="install">git clone avnisinghal001/everstate<CopyButton text={CLONE} /></span>
             </div>
             </div>
-            <div className="side-proof" aria-label="Measured results">
-              <div><b>1.3 ms</b><span>median recall on Redis, 1k memories</span></div>
-              <div><b>0.70</b><span>top-1 recall on reworded questions</span></div>
-              <div><b>0 / 3</b><span>fabricated memories let through</span></div>
-              <div><b>15+</b><span>adapters behind 7 interfaces</span></div>
-            </div>
+            <HeroStack />
+          </div>
+          <div className="wrap proof" aria-label="Measured results">
+            <div><b>1</b><span>active version after 40 concurrent writers on 4 engine replicas</span></div>
+            <div><b>0</b><span>agent-written memories recalled before a person approves them</span></div>
+            <div><b>86%</b><span>of unrelated questions return nothing on a held-out set (EmbeddingGemma)</span></div>
+            <div><b>3</b><span>backends every change is tested on: in-process, Redis 8, Spanner emulator</span></div>
           </div>
           <div className="scene-wrap">
             <div className="scene-scroll" ref={(el) => { if (el && el.scrollWidth > el.clientWidth && el.scrollLeft === 0) el.scrollLeft = (el.scrollWidth - el.clientWidth) * 0.42; }}>
@@ -202,14 +404,15 @@ export default function App() {
                   <NatureBackdrop variant="forest" />
                   <div className="vignette trace">
                     <div><span className="c">recall</span>(<span className="d">"plan a team lunch with Ada"</span>)</div>
-                    {[["embed", 6], ["search", 62], ["hydrate", 18], ["score", 4], ["arbitrate", 4]].map(([s, w]) => (
-                      <div className="bar-row" key={String(s)}><span className="d">{s}</span><i style={{ inlineSize: `${w}%` }} /><span>{(Number(w) / 70).toFixed(2)}</span></div>
+                    {/* stages_ms of one measured recall: Redis 8, EmbeddingGemma on CPU (log scale) */}
+                    {[["embed_query", 1667], ["vector_search", 2.6], ["hydrate", 1.6], ["score", 0.19], ["arbitrate", 0.02]].map(([s, ms]) => (
+                      <div className="bar-row" key={String(s)}><span className="d">{s}</span><i style={{ inlineSize: `${Math.max(3, (Math.log10(Number(ms) * 100 + 1) / Math.log10(166701)) * 62)}%` }} /><span>{Number(ms) >= 10 ? Math.round(Number(ms)) : Number(ms)} ms</span></div>
                     ))}
-                    <div style={{ marginTop: 10 }}><span className="c">→</span> 2 memories · 1 suppressed · <span className="c">1.3 ms</span></div>
+                    <div style={{ marginTop: 10 }}><span className="c">→</span> 2 memories · 1 suppressed · <span className="c">full trace</span></div>
                     <div className="d">diet 0.81 = 0.75·sim + 0.15·recency + 0.10·conf + 0.20·utility</div>
                   </div>
                 </div>
-                <div><h3>Every recall explains itself</h3><p><b>Scores, stage timings and suppressions</b> come back with each result, so relevance is debugged with numbers, not guesses.</p></div>
+                <div><h3>Every recall explains itself</h3><p><b>Scores, stage timings and suppressions</b> come back with each result. Here, embedding the question is the whole cost, and the trace says so.</p></div>
               </article>
             </div>
           </div>
@@ -263,7 +466,7 @@ export default function App() {
               <article className="use reveal">
                 <Pictogram name="company" size={5} />
                 <h3>A company brain</h3>
-                <p>Decisions and context from chats, docs and tickets, scoped by team and permissioned by default.</p>
+                <p>Decisions and context from conversations, transcripts and agent tool calls, scoped by team and permissioned by default.</p>
               </article>
               <article className="use reveal">
                 <Pictogram name="person" size={5} />
@@ -283,35 +486,39 @@ export default function App() {
         <section className="sec" id="benchmarks">
           <div className="wrap">
             <Head kicker="Benchmarks" title="Measured, not promised.">
-              40 questions reworded so they share almost no words with the memory that answers them, hidden among 960
-              look-alike memories. Reproduce it with <span className="mono">make bench-full</span>.
+              40 questions reworded so they share almost no words with the memory that answers them, hidden among 200
+              look-alike memories, plus 48 questions memory cannot answer and a held-out set written separately. With samples
+              this small, read the confidence interval, not the point. Reproduce it with{" "}
+              <span className="mono">make bench-full</span>.
             </Head>
             <div className="bench">
               <div className="chart reveal">
                 <h3>Finding the right memory</h3>
-                <p className="sub">Top-1 recall on reworded questions, 1,000 memories (higher is better)</p>
-                {[["EmbeddingGemma · Redis", 0.7, true], ["EmbeddingGemma · exact scan", 0.7, true], ["Keyword hashing (no model)", 0.15, false]].map(([l, v, c]) => (
+                <p className="sub">Top-1 recall on reworded questions among 240 memories (higher is better)</p>
+                {[["EmbeddingGemma, unified engine", 0.68, true], ["Keyword hashing, no model", 0.15, false]].map(([l, v, c]) => (
                   <div className="hbar" key={String(l)}><span>{l}</span><div className="track"><div className={`fill ${c ? "clay" : ""}`} style={{ transform: `scaleX(${v})` }} /></div><span className="v">{Number(v).toFixed(2)}</span></div>
                 ))}
-                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>Top-5 recall: 0.80 with EmbeddingGemma, 0.17 without a model.</p>
+                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>95% intervals: 0.68 is [0.52, 0.80]; 0.15 is [0.07, 0.29]. Measured on 26 Dec 2026, in-process and on Redis 8 with the same result.</p>
               </div>
               <div className="chart reveal">
                 <h3>Staying fast as memory grows</h3>
-                <p className="sub">Median retrieval time in milliseconds (lower is better, log scale)</p>
-                {[["Redis · 1k memories", 1.4, true], ["Redis · 10k memories", 1.9, true], ["Exact scan · 1k", 28.2, false], ["Exact scan · 10k", 278.9, false]].map(([l, v, c]) => (
-                  <div className="hbar" key={String(l)}><span>{l}</span><div className="track"><div className={`fill ${c ? "clay" : ""}`} style={{ transform: `scaleX(${Math.log10(Number(v) + 1) / Math.log10(300)})` }} /></div><span className="v">{Number(v).toFixed(1)}</span></div>
+                <p className="sub">Median retrieval time in milliseconds, before embedding the question (lower is better, log scale)</p>
+                {[["Redis · 1k memories", 5.4, true], ["Redis · 10k memories", 10.4, true], ["Exact scan · 1k", 91.1, false], ["Exact scan · 10k", 563.0, false]].map(([l, v, c]) => (
+                  <div className="hbar" key={String(l)}><span>{l}</span><div className="track"><div className={`fill ${c ? "clay" : ""}`} style={{ transform: `scaleX(${Math.log10(Number(v) + 1) / Math.log10(600)})` }} /></div><span className="v">{Number(v).toFixed(1)}</span></div>
                 ))}
-                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>10× more memories cost Redis +0.5 ms; a brute-force scan gets 10× slower.</p>
+                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>10× more memories roughly double Redis retrieval time; a brute-force scan gets 6× slower. Embedding a new question costs far more: 0.8–1.8 s with EmbeddingGemma on CPU in Docker, 0.2–0.3 s with its Q8 build. A repeated question is served from cache in about 1.5 ms.</p>
               </div>
             </div>
             <div className="gov">
-              <div className="reveal"><b>0 of 3</b><span>fabricated memories accepted by the consolidation gate (4/4 grounded ones kept)</span></div>
-              <div className="reveal"><b>3 of 3</b><span>scope conflicts resolved to the right rule</span></div>
-              <div className="reveal"><b>98.5%</b><span>agreement between fast (HNSW) and exact search, top-5</span></div>
+              <div className="reveal"><b>82–86%</b><span>of unrelated questions return nothing on held-out sets at the calibrated EmbeddingGemma floor (was 4%). Every direct question is answered; half of indirect ones are missed</span></div>
+              <div className="reveal"><b>0 of 3</b><span>fabricated candidates passed the grounding gate (scripted candidates, not a live model)</span></div>
+              <div className="reveal"><b>3 of 3</b><span>hand-written scope conflicts resolved to the right rule</span></div>
+              <div className="reveal"><b>1 of 40</b><span>versions left ACTIVE after 40 concurrent writes of one key across 4 engine replicas</span></div>
             </div>
             <p className="fine">
-              MacBook (Apple silicon), Redis 8.10 vector sets, EmbeddingGemma via Ollama, 24 Nov 2026. Retrieval excludes
-              embedding the question (about 85 ms on CPU). A synthetic workload; public long-memory benchmarks are next.
+              MacBook (Apple silicon) shared with other workloads, Redis 8.2 in Docker. Retrieval latency: hashing embedder,
+              1k and 10k memories, 25 Dec 2026. Quality and relevance: EmbeddingGemma through Ollama, 26 Dec 2026. Treat absolute
+              numbers as indicative. A synthetic workload; public long-memory benchmarks are on the roadmap.
             </p>
           </div>
         </section>
@@ -320,14 +527,79 @@ export default function App() {
         <section className="sec" id="infrastructure">
           <div className="wrap">
             <Head kicker="Infrastructure" title="Native to Google Cloud. Portable everywhere else.">
-              One engine, seven interfaces. In production, Spanner is the source of truth and Memorystore serves reads
-              in about a millisecond. On a laptop, everything runs in Redis and Ollama.
+              One engine, one service. In production, Spanner is the single source of truth for memories, events and
+              access facts, with exact vector search inside the same transactions. On a laptop, everything runs in Redis and Ollama.
             </Head>
             <div className="infra reveal"><InfraScene /></div>
             <div className="profiles">
-              <div className="profile reveal"><code>profile = gcp</code><p>Spanner + ANN, BigQuery events, Vertex AI embeddings and Gemini, Memorystore as the serving tier.</p></div>
-              <div className="profile reveal"><code>profile = redis</code><p>Redis 8 or Valkey serves everything: store, vector index, cache and event stream.</p></div>
+              <div className="profile reveal"><code>profile = gcp</code><p>Spanner for memories, events and directory (exact KNN, ANN optional on Enterprise), Vertex AI embeddings and Gemini, Redis as an optional cache.</p></div>
+              <div className="profile reveal"><code>profile = redis</code><p>Redis 8 or Valkey serves everything: store, vector index, cache, event stream and directory.</p></div>
               <div className="profile reveal"><code>profile = local</code><p>In-process with deterministic stand-ins. The full test suite runs with no cloud account.</p></div>
+            </div>
+            <p className="fine">The Google Cloud path is tested against the Cloud Spanner emulator and SDK fakes; it has not yet run in a live project.</p>
+          </div>
+        </section>
+
+        {/* ---------------------------------------------------------- get started */}
+        <section className="sec" id="get-started">
+          <div className="wrap">
+            <Head kicker="Get started" title={<>Clone it, run it, deploy it.</>}>
+              Everstate ships as a repository, not a package. Clone it, run it on your laptop with no cloud account, then deploy
+              the same image anywhere.
+            </Head>
+            <div className="steps">
+              <div className="step reveal">
+                <span className="step-n">1</span>
+                <h3>Clone</h3>
+                <p>You need Python 3.11+, <code>uv</code> and Node 20.19+.</p>
+                <Terminal title="terminal" code={CLONE} plain wrap />
+              </div>
+              <div className="step reveal">
+                <span className="step-n">2</span>
+                <h3>Run locally</h3>
+                <p>The default local profile keeps everything in memory with deterministic stand-ins, so nothing talks to a cloud.</p>
+                <Terminal title="terminal" code={RUN} />
+              </div>
+              <div className="step reveal">
+                <span className="step-n">3</span>
+                <h3>Plug in an agent</h3>
+                <p>Use the Python service, run the MCP server, or call the HTTP API. See your framework below.</p>
+                <a className="btn btn-line btn-sm" href="#frameworks">Pick a framework</a>
+              </div>
+            </div>
+            <h3 className="sub-h reveal">Deploy</h3>
+            <div className="profiles">
+              {DEPLOY.map((d) => (
+                <div className="profile reveal" key={d.name}>
+                  <div className="deploy-head"><b>{d.name}</b><span className="pill-tag">{d.tag}</span></div>
+                  <p>{d.body}</p>
+                  <Terminal title="terminal" code={d.code} plain />
+                </div>
+              ))}
+            </div>
+            <p className="fine">
+              Never commit <code>.env</code>, service-account keys or <code>terraform.tfvars</code>; they are git-ignored. The container
+              runs as a non-root user.
+            </p>
+          </div>
+        </section>
+
+        {/* ---------------------------------------------------------- frameworks */}
+        <section className="sec" id="frameworks">
+          <div className="wrap">
+            <Head kicker="Frameworks" title={<>Works with the agent stack you already use.</>}>
+              One engine, five doors: Google ADK, LangGraph, any MCP client, plain Python, or HTTP from any language. Agent
+              integrations go through the same authorization as the dashboard, and what an agent writes waits for approval.
+            </Head>
+            <div className="code-win fw reveal">
+              <div className="code-tabs" role="tablist" aria-label="Framework">
+                {FRAMEWORKS.map((f) => (
+                  <button key={f.id} role="tab" aria-selected={fw === f.id} onClick={() => setFw(f.id)}>{f.label}</button>
+                ))}
+              </div>
+              <div className="fw-note">{framework.note}</div>
+              <pre><code>{highlight(framework.code)}</code></pre>
+              <div className="fw-foot"><CopyButton text={framework.code} label="copy snippet" /></div>
             </div>
           </div>
         </section>
@@ -338,11 +610,11 @@ export default function App() {
             <div className="reveal">
               <span className="kicker">Developers</span>
               <h2 className="serif" style={{ margin: "14px 0 0", font: "400 clamp(2.1rem,4vw,3.2rem)/1.04 var(--font-serif)", letterSpacing: "-0.03em" }}>
-                Seven interfaces. Laws enforced by tests.
+                Eight ports. Laws enforced by tests.
               </h2>
               <p className="muted" style={{ marginTop: 16 }}>
-                The engine depends only on interfaces; every database and model is an adapter you can swap or write yourself,
-                then prove with the same contract tests the built-ins pass.
+                The engine depends only on interfaces; every database and model is an adapter you can swap or write yourself.
+                Storage adapters prove themselves with the same contract tests the built-ins pass.
               </p>
               <ul className="laws">
                 <li><span><b>Tenant isolation.</b> No read, write or delete crosses an organisation.</span></li>
@@ -363,16 +635,34 @@ export default function App() {
           </div>
         </section>
 
+        {/* ---------------------------------------------------------- roadmap */}
+        <section className="sec" id="roadmap">
+          <div className="wrap">
+            <Head kicker="Roadmap" title={<>Where this goes next.</>}>
+              What is built is measured and tested. What follows is a plan, not a promise, ordered by what unlocks the next step.
+            </Head>
+            <ol className="road">
+              {ROADMAP.map((r, i) => (
+                <li className="road-item reveal" key={r.title}>
+                  <span className="road-n">{String(i + 1).padStart(2, "0")}</span>
+                  <div><h4>{r.title}<span className={`status ${r.status}`}>{r.status}</span></h4><p>{r.body}</p></div>
+                </li>
+              ))}
+            </ol>
+            <p className="fine">Want to help? Open an issue or a pull request on <a href={REPO} style={{ textDecoration: "underline" }}>GitHub</a>.</p>
+          </div>
+        </section>
+
         {/* ---------------------------------------------------------- cta */}
         <div className="wrap">
           <section className="cta reveal">
             <NatureBackdrop variant="dawn" />
             <div className="cta-in">
               <h2>Give your agents a memory worth trusting.</h2>
-              <p>Open-source core, Google Cloud native, and running on your laptop in one command.</p>
+              <p>Open-source core, built for Google Cloud, and running on your laptop in minutes.</p>
               <div className="hero-actions" style={{ justifyContent: "center" }}>
-                <a className="btn btn-ink" href="#developers">Start building</a>
-                <a className="btn btn-line" href={REPO}>Read the docs</a>
+                <a className="btn btn-ink" href="#get-started">Clone &amp; run</a>
+                <a className="btn btn-line" href={REPO}>View on GitHub</a>
               </div>
             </div>
           </section>

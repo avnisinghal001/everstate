@@ -4,27 +4,17 @@ output "project_id" {
 }
 
 output "model_name" {
-  description = "Gemini model configured for ADK agents and BigQuery AI"
+  description = "Gemini model configured for chat and consolidation"
   value       = var.model_name
 }
 
-output "interview_agent_url" {
-  description = "Cloud Run service URL for InterviewAgent"
-  value       = google_cloud_run_v2_service.interview_agent.uri
-}
-
-output "preference_agent_url" {
-  description = "Cloud Run service URL for PreferenceAgent"
-  value       = google_cloud_run_v2_service.preference_agent.uri
-}
-
 output "ui_service_url" {
-  description = "Cloud Run service URL for Material Light UI Service"
+  description = "Everstate service URL (dashboard + API)"
   value       = google_cloud_run_v2_service.ui_service.uri
 }
 
 output "bigquery_dataset_id" {
-  description = "BigQuery dataset ID containing agent logs and remote model"
+  description = "Legacy BigQuery telemetry dataset (retained, unused by the service)"
   value       = google_bigquery_dataset.agent_telemetry.dataset_id
 }
 

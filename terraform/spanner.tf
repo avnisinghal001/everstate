@@ -245,5 +245,76 @@ CREATE TABLE IF NOT EXISTS MemoryCompactionState (
   UpdatedAt TIMESTAMP OPTIONS (allow_commit_timestamp=true)
 ) PRIMARY KEY (ScopeType, ScopeId)
 EOD
+    ,
+    # ---- Everstate engine schema (src/everstate/adapters/google/spanner.py:ddl). Appended only: the legacy
+    # tables above are no longer read or written but are kept so no applied database is ever recreated.
+    <<EOD
+CREATE TABLE IF NOT EXISTS EverstateMemories (
+  TenantId STRING(320) NOT NULL,
+  MemoryId STRING(64) NOT NULL,
+  ScopeKey STRING(640) NOT NULL,
+  ScopeLevel STRING(16) NOT NULL,
+  Kind STRING(16) NOT NULL,
+  MemKey STRING(256) NOT NULL,
+  Content STRING(MAX) NOT NULL,
+  Confidence FLOAT64 NOT NULL,
+  Status STRING(16) NOT NULL,
+  Embedding ARRAY<FLOAT32>(vector_length=>768),
+  EmbeddingModel STRING(128),
+  Doc JSON NOT NULL,
+  CreatedAt TIMESTAMP NOT NULL,
+  UpdatedAt TIMESTAMP NOT NULL,
+  ExpiresAt TIMESTAMP,
+  Supersedes STRING(64),
+  Version INT64 NOT NULL,
+) PRIMARY KEY (TenantId, MemoryId),
+  ROW DELETION POLICY (OLDER_THAN(ExpiresAt, INTERVAL 0 DAY))
+EOD
+    ,
+    <<EOD
+CREATE INDEX IF NOT EXISTS EverstateMemoriesByKey ON EverstateMemories(TenantId, ScopeKey, MemKey, Status)
+EOD
+    ,
+    <<EOD
+CREATE INDEX IF NOT EXISTS EverstateMemoriesByUpdated ON EverstateMemories(TenantId, UpdatedAt DESC)
+EOD
+    ,
+    <<EOD
+CREATE INDEX IF NOT EXISTS EverstateMemoriesByScope ON EverstateMemories(TenantId, ScopeKey, Status)
+  STORING (Kind, Embedding, EmbeddingModel, ExpiresAt)
+EOD
+    ,
+    <<EOD
+CREATE TABLE IF NOT EXISTS EverstateEvents (
+  TenantId STRING(320) NOT NULL,
+  EventId STRING(64) NOT NULL,
+  Ts TIMESTAMP NOT NULL,
+  Kind STRING(64) NOT NULL,
+  Actor STRING(320) NOT NULL,
+  SessionId STRING(640),
+  ScopeKey STRING(640),
+  Payload JSON NOT NULL,
+  ExpiresAt TIMESTAMP,
+) PRIMARY KEY (TenantId, EventId),
+  ROW DELETION POLICY (OLDER_THAN(ExpiresAt, INTERVAL 0 DAY))
+EOD
+    ,
+    <<EOD
+CREATE INDEX IF NOT EXISTS EverstateEventsByActorSession ON EverstateEvents(TenantId, Actor, SessionId, Ts)
+EOD
+    ,
+    <<EOD
+CREATE INDEX IF NOT EXISTS EverstateEventsByTs ON EverstateEvents(TenantId, Ts DESC)
+EOD
+    ,
+    <<EOD
+CREATE TABLE IF NOT EXISTS EverstateDirectory (
+  TenantId STRING(320) NOT NULL,
+  Kind STRING(32) NOT NULL,
+  Id STRING(128) NOT NULL,
+  Doc JSON NOT NULL,
+  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+) PRIMARY KEY (TenantId, Kind, Id)
+EOD
   ]
 }

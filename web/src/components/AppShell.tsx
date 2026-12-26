@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import { BrandMark } from "./BrandMark";
 import { ACCENTS, useAccent, useTheme, useToast, useWorkspace, type Accent } from "../app/Providers";
-import { copyText, initials } from "../lib/utils";
+import { initials } from "../lib/utils";
 import { Icon, type IconName } from "./Icon";
 import { Button, Field, Input, Modal, Spinner, useGlobalShortcut } from "./ui";
 
@@ -15,19 +15,15 @@ interface NavItem {
 
 const MAIN_NAV: NavItem[] = [
   { to: "/", label: "Chat & recall", icon: "message", end: true },
-  { to: "/studio?s=sessions", label: "Sessions", icon: "messages" },
   { to: "/studio", label: "Memories", icon: "brain" },
-  { to: "/studio?s=optimize", label: "Optimize", icon: "wand" },
-  { to: "/studio?s=jobs", label: "Jobs", icon: "activity" },
+  { to: "/studio?s=review", label: "Review queue", icon: "checklist" },
+  { to: "/studio?s=sessions", label: "Sessions", icon: "messages" },
 ];
 
 const CONFIG_NAV: NavItem[] = [
-  { to: "/studio?s=entities", label: "Entities", icon: "users" },
-  { to: "/studio?s=categories", label: "Categories", icon: "tag" },
-  { to: "/studio?s=ingest", label: "Ingest", icon: "upload" },
-  { to: "/studio?s=extractors", label: "Extractors", icon: "cpu" },
-  { to: "/studio?s=backend", label: "Backend", icon: "database" },
-  { to: "/studio?s=security", label: "Security", icon: "shield" },
+  { to: "/studio?s=directory", label: "Teams & agents", icon: "users" },
+  { to: "/studio?s=access", label: "API keys & MCP", icon: "key" },
+  { to: "/studio?s=system", label: "System", icon: "server" },
 ];
 
 const LEARN_NAV: NavItem[] = [{ to: "/how-it-works", label: "How it works", icon: "info" }];
@@ -112,83 +108,65 @@ function AccentPicker({ value, onChange }: { value: Accent; onChange: (accent: A
   );
 }
 
-function ScopeDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { userId, setUserId, sessionId, setSessionId, newSession, scopes, setScopes, email } = useWorkspace();
+function IdentityDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { me, sessionId, setSessionId, newSession } = useWorkspace();
   const { toast } = useToast();
-  const [draftUser, setDraftUser] = useState(userId);
   const [draftSession, setDraftSession] = useState(sessionId);
-  const [draftScopes, setDraftScopes] = useState(scopes);
 
   useEffect(() => {
-    if (!open) return;
-    setDraftUser(userId);
-    setDraftSession(sessionId);
-    setDraftScopes(scopes);
-  }, [open, userId, sessionId, scopes]);
+    if (open) setDraftSession(sessionId);
+  }, [open, sessionId]);
 
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title="Workspace scope"
-      description={`Signed in as ${email || "local developer"}. Scopes decide which memories are read and written.`}
+      title="Identity & session"
+      description="Who you are comes from your sign-in. Only the active chat session is yours to choose."
       footer={
         <>
           <Button
             variant="ghost"
-            icon="copy"
-            onClick={async () => {
-              await copyText(JSON.stringify({ user: draftUser, session: draftSession, ...draftScopes }, null, 2));
-              toast("success", "Scope copied");
+            icon="refresh"
+            onClick={() => {
+              newSession();
+              toast("info", "New session started");
+              onClose();
             }}
           >
-            Copy
+            New session
           </Button>
           <Button
             variant="primary"
             onClick={() => {
-              setUserId(draftUser.trim() || userId);
-              setSessionId(draftSession.trim() || sessionId);
-              setScopes(draftScopes);
-              toast("success", "Scope updated");
-              onClose();
+              const next = draftSession.trim();
+              if (next && !/[\s/]/.test(next)) {
+                setSessionId(next);
+                toast("success", "Session switched");
+                onClose();
+              } else {
+                toast("error", "Invalid session id", "Use 1-128 characters without spaces or '/'.");
+              }
             }}
           >
-            Save scope
+            Use session
           </Button>
         </>
       }
     >
-      <div className="form-grid">
-        <Field label="User scope" className="span-2" hint="Every recall and write is scoped to this identity.">
-          <Input value={draftUser} onChange={(event) => setDraftUser(event.target.value)} placeholder="user:you@example.com" />
-        </Field>
-        <Field label="Session" className="span-2" hint="Turns and extractions attach to the active session.">
-          <div className="row">
-            <Input value={draftSession} onChange={(event) => setDraftSession(event.target.value)} />
-            <Button
-              icon="refresh"
-              onClick={() => {
-                newSession();
-                onClose();
-                toast("info", "New session started");
-              }}
-            >
-              New
-            </Button>
-          </div>
-        </Field>
-        <Field label="Org">
-          <Input value={draftScopes.org_id} onChange={(event) => setDraftScopes({ ...draftScopes, org_id: event.target.value })} />
-        </Field>
-        <Field label="Team">
-          <Input value={draftScopes.team_id} onChange={(event) => setDraftScopes({ ...draftScopes, team_id: event.target.value })} />
-        </Field>
-        <Field label="Agent">
-          <Input value={draftScopes.agent_id} onChange={(event) => setDraftScopes({ ...draftScopes, agent_id: event.target.value })} />
-        </Field>
-        <Field label="User entity">
-          <Input value={draftScopes.user_id} onChange={(event) => setDraftScopes({ ...draftScopes, user_id: event.target.value })} />
+      <div className="stack" style={{ gap: 10 }}>
+        <div className="row-between"><span className="muted">Signed in as</span><span className="mono">{me?.email ?? "…"}</span></div>
+        <div className="row-between">
+          <span className="muted">Tenant</span>
+          <span className="mono">{me?.tenant ?? "…"}{me?.personal_tenant ? " (personal)" : ""}</span>
+        </div>
+        <div className="row-between"><span className="muted">Role</span><span>{me?.is_admin ? "Tenant admin" : "Member"}</span></div>
+        <div className="row-between">
+          <span className="muted">Teams</span>
+          <span>{me?.teams.length ? me.teams.map((t) => t.id).join(", ") : "none"}</span>
+        </div>
+        <Field label="Active session" hint="Chat turns are recorded in this session; consolidate it to extract memories.">
+          <Input value={draftSession} onChange={(event) => setDraftSession(event.target.value)} />
         </Field>
       </div>
     </Modal>
@@ -196,7 +174,7 @@ function ScopeDialog({ open, onClose }: { open: boolean; onClose: () => void }) 
 }
 
 function UserMenu({ onClose, onOpenScope }: { onClose: () => void; onOpenScope: () => void }) {
-  const { email, userId } = useWorkspace();
+  const { email, me } = useWorkspace();
   const { theme, toggleTheme, setTheme } = useTheme();
   const { accent, setAccent } = useAccent();
   return (
@@ -217,14 +195,14 @@ function UserMenu({ onClose, onOpenScope }: { onClose: () => void; onOpenScope: 
       <div className="row" style={{ padding: "8px 8px 10px", gap: 10 }}>
         <span className="avatar">{initials(email || "local")}</span>
         <div className="user-meta">
-          <span className="user-name">{email || "Local developer"}</span>
-          <span className="user-scope mono">{userId}</span>
+          <span className="user-name">{email || "Signed in"}</span>
+          <span className="user-scope mono">{me?.tenant ?? ""}</span>
         </div>
       </div>
       <hr />
       <button className="palette-item" onClick={() => { onOpenScope(); onClose(); }} role="menuitem">
         <Icon name="userCheck" size={16} />
-        Workspace scope
+        Identity & session
         <span className="kbd">S</span>
       </button>
       <button className="palette-item" onClick={toggleTheme} role="menuitem">
@@ -260,12 +238,11 @@ function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void 
     () => [
       { id: "chat", label: "Open chat & recall", icon: "message" as IconName, run: () => navigate("/") },
       { id: "memories", label: "Open memories", icon: "brain" as IconName, run: () => navigate("/studio") },
+      { id: "review", label: "Open review queue", icon: "checklist" as IconName, run: () => navigate("/studio?s=review") },
       { id: "sessions", label: "Open sessions", icon: "messages" as IconName, run: () => navigate("/studio?s=sessions") },
-      { id: "optimize", label: "Open optimize", icon: "wand" as IconName, run: () => navigate("/studio?s=optimize") },
-      { id: "jobs", label: "Open jobs", icon: "activity" as IconName, run: () => navigate("/studio?s=jobs") },
-      { id: "ingest", label: "Open ingest", icon: "upload" as IconName, run: () => navigate("/studio?s=ingest") },
-      { id: "extractors", label: "Open extractors", icon: "cpu" as IconName, run: () => navigate("/studio?s=extractors") },
-      { id: "security", label: "Open security", icon: "shield" as IconName, run: () => navigate("/studio?s=security") },
+      { id: "directory", label: "Teams & agents", icon: "users" as IconName, run: () => navigate("/studio?s=directory") },
+      { id: "access", label: "API keys & MCP", icon: "key" as IconName, run: () => navigate("/studio?s=access") },
+      { id: "system", label: "System status", icon: "server" as IconName, run: () => navigate("/studio?s=system") },
       { id: "how", label: "How it works", icon: "info" as IconName, run: () => navigate("/how-it-works") },
       { id: "new-session", label: "Start a new session", icon: "refresh" as IconName, run: () => { newSession(); toast("info", "New session started"); } },
       { id: "theme", label: "Toggle theme", icon: "moon" as IconName, run: toggleTheme },
@@ -342,14 +319,14 @@ function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void 
 }
 
 const TITLES: Record<string, { title: string; sub: string }> = {
-  "/": { title: "Chat & recall", sub: "Capture, consolidate, recall" },
+  "/": { title: "Chat & recall", sub: "Capture, consolidate, review, recall" },
   "/studio": { title: "Memory studio", sub: "Inspect and govern the memory bank" },
   "/how-it-works": { title: "How Everstate works", sub: "Architecture and lifecycle" },
 };
 
 export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
-  const { email, userId } = useWorkspace();
+  const { email, me } = useWorkspace();
   const { theme, toggleTheme } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -434,16 +411,13 @@ export function AppShell({ children }: { children: ReactNode }) {
         <div className="sidebar-spacer" />
 
         <div className="sidebar-card">
-          <div className="row-between">
-            <span className="sidebar-card-title">Dream cycle</span>
-            <TagDot />
-          </div>
+          <span className="sidebar-card-title">Consolidation</span>
           <p className="sidebar-card-copy">
-            Consolidate recent sessions into durable, scoped memories while the agents sleep.
+            Consolidate your sessions into grounded memory proposals, then review them before agents can use them.
           </p>
           <NavLink to="/?stage=extract" className="btn btn-secondary btn-sm" style={{ justifyContent: "center" }}>
             <Icon name="sparkles" size={14} />
-            Run extraction
+            Consolidate sessions
           </NavLink>
         </div>
 
@@ -451,8 +425,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           <button className="sidebar-user" onClick={() => setUserOpen((prev) => !prev)} aria-haspopup="menu" aria-expanded={userOpen}>
             <span className="avatar">{initials(email || "local")}</span>
             <span className="user-meta">
-              <span className="user-name">{email || "Local developer"}</span>
-              <span className="user-scope mono">{userId || "user:current"}</span>
+              <span className="user-name">{email || "Signed in"}</span>
+              <span className="user-scope mono">{me ? `${me.tenant}${me.is_admin ? " · admin" : ""}` : ""}</span>
             </span>
             <Icon name="chevronDown" size={15} />
           </button>
@@ -475,7 +449,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               <span className="search-label" style={{ color: "var(--fg-muted)" }}>Search</span>
               <span className="kbd" style={{ marginLeft: 2 }}>⌘K</span>
             </button>
-            <button className="btn btn-ghost btn-sm btn-icon" onClick={() => setScopeOpen(true)} title="Workspace scope" aria-label="Workspace scope">
+            <button className="btn btn-ghost btn-sm btn-icon" onClick={() => setScopeOpen(true)} title="Identity & session" aria-label="Identity and session">
               <Icon name="userCheck" size={17} />
             </button>
             <button className="btn btn-ghost btn-sm btn-icon" onClick={toggleTheme} title={theme === "dark" ? "Switch to light" : "Switch to dark"} aria-label="Toggle theme">
@@ -491,24 +465,15 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         <footer style={{ padding: "0 24px 20px", maxWidth: "var(--content-max)", margin: "0 auto", width: "100%" }}>
           <div className="row-between" style={{ fontSize: "var(--text-caption-1)", color: "var(--fg-muted)" }}>
-            <span>Everstate · scoped cognitive memory for agents</span>
-            <span className="mono">v1.0</span>
+            <span>Everstate · governed long-term memory for agents</span>
+            <span className="mono">v2.0</span>
           </div>
         </footer>
       </div>
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
-      <ScopeDialog open={scopeOpen} onClose={() => setScopeOpen(false)} />
+      <IdentityDialog open={scopeOpen} onClose={() => setScopeOpen(false)} />
     </div>
-  );
-}
-
-function TagDot() {
-  return (
-    <span className="row" style={{ gap: 5, fontSize: "var(--text-caption-2)", color: "var(--fg-muted)" }}>
-      <span className="dot live" />
-      ready
-    </span>
   );
 }
 

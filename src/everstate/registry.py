@@ -18,10 +18,11 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from everstate.domain import AdapterUnavailable, ConfigurationError
+from everstate.ports import PORT_NAMES
 
 Factory = Callable[["Settings", "BuildContext"], Any]  # noqa: F821 - forward refs for docs
 
-PORTS = ("embedder", "llm", "store", "index", "cache", "events", "researcher")
+PORTS = PORT_NAMES   # kept as a name for adapter authors; same tuple as everstate.ports.PORT_NAMES
 
 
 @dataclass
@@ -103,6 +104,7 @@ for _port, _name, _target in [
     ("index", "memory", f"{_A}.memory:build_index"),
     ("cache", "memory", f"{_A}.memory:build_cache"),
     ("events", "memory", f"{_A}.memory:build_events"),
+    ("directory", "memory", f"{_A}.memory:build_directory"),
     ("cache", "none", f"{_A}.memory:build_null_cache"),
     ("embedder", "hashing", f"{_A}.local:build_hashing_embedder"),
     ("llm", "offline", f"{_A}.local:build_offline_llm"),
@@ -115,15 +117,14 @@ for _port, _name, _target in [
     ("index", "redis", f"{_A}.redis:build_index"),
     ("cache", "redis", f"{_A}.redis:build_cache"),
     ("events", "redis", f"{_A}.redis:build_events"),
+    ("directory", "redis", f"{_A}.redis:build_directory"),
     # Google Cloud
     ("embedder", "vertex", f"{_A}.google.vertex:build_embedder"),
     ("llm", "gemini", f"{_A}.google.vertex:build_llm"),
     ("store", "spanner", f"{_A}.google.spanner:build_store"),
     ("index", "spanner", f"{_A}.google.spanner:build_index"),
-    ("store", "firestore", f"{_A}.google.firestore:build_store"),
-    ("index", "firestore", f"{_A}.google.firestore:build_index"),
-    ("index", "vertex_vector_search", f"{_A}.google.vector_search:build_index"),
-    ("events", "bigquery", f"{_A}.google.bigquery:build_events"),
+    ("events", "spanner", f"{_A}.google.spanner:build_events"),
+    ("directory", "spanner", f"{_A}.google.spanner:build_directory"),
     # Managed vector databases (REST, no SDK)
     ("index", "qdrant", f"{_A}.vectordb:build_qdrant"),
     ("index", "pinecone", f"{_A}.vectordb:build_pinecone"),

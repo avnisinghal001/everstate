@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
 
 from everstate.domain import (
     Hit, Memory, MemoryKind, MemoryStatus, RecallQuery, ScopeLevel, ScoredMemory, Suppressed,
@@ -84,12 +83,18 @@ class Hydrate:
     name = "hydrate"
 
     async def __call__(self, s: RecallState) -> RecallState:
+        # The store is the authority: a stale or foreign index entry is dropped here, so the
+        # index can only ever under-report, never leak a superseded, deleted or out-of-scope row.
         ids = [h.memory_id for h in s.hits]
         rows = await s.rt.store.get_many(s.query.tenant_id, ids)
         allowed = {sc.key for sc in s.query.scopes}
+        kinds = set(s.query.kinds) if s.query.kinds else None
+        model = s.rt.embedder.model_id
         s.memories = {
             m.id: m for m in rows
-            if m.status is MemoryStatus.ACTIVE and not m.expired and (not allowed or m.scope.key in allowed)
+            if m.status is MemoryStatus.ACTIVE and not m.expired and m.tenant_id == s.query.tenant_id
+            and (not allowed or m.scope.key in allowed) and (kinds is None or m.kind in kinds)
+            and (m.embedding_model is None or m.embedding_model == model)
         }
         return s
 
@@ -99,7 +104,7 @@ class Score:
 
     async def __call__(self, s: RecallState) -> RecallState:
         cfg, now = s.rt.settings.recall, time.time()
-        floor = max(cfg.min_similarity, s.query.min_similarity)
+        floor = max(s.rt.min_similarity, s.query.min_similarity)
         for hit in s.hits:
             m = s.memories.get(hit.memory_id)
             if m is None or hit.similarity < floor:
@@ -152,6 +157,3 @@ class TopK:
 def build_recall_pipeline() -> Pipeline[RecallState]:
     return Pipeline("recall", EmbedQuery(), VectorSearch(), Hydrate(), Score(), Arbitrate(), TopK())
 
-
-def explain(state: RecallState) -> dict[str, Any]:
-    return {"stages_ms": dict(state.trace), "candidates": len(state.hits), "hydrated": len(state.memories)}

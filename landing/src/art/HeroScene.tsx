@@ -1,6 +1,6 @@
 /**
  * Hero illustration: input → everstate → memory → agent.
- * Scattered fragments (chats, email, docs, tool calls) and one user query flow into a black
+ * Scattered fragments (chats, transcripts, agent turns, tool calls) and one user query flow into a black
  * Everstate box. It lifts the right memories out of a scoped memory field and hands a
  * cited answer to the agent. Line art; clay marks only what is relevant to the query.
  */
@@ -92,7 +92,7 @@ function Fragment({ at, k, hot }: { at: P; k: number; hot: boolean }) {
   return <Box f={f} tone={hot ? "clay" : "line"} className="frag" />;
 }
 
-const GLYPHS: Array<[number, number, string]> = [[1, 0.28, "chat"], [3, 0.46, "email"], [8, 0.22, "doc"], [13, 0.38, "tool call"], [15, 0.55, "calendar"]];
+const GLYPHS: Array<[number, number, string]> = [[1, 0.28, "chat"], [3, 0.46, "transcript"], [8, 0.22, "agent turn"], [13, 0.38, "tool call"], [15, 0.55, "API write"]];
 
 /* --------------------------------------------------------------- memory field */
 const MF: P = [900, 268];

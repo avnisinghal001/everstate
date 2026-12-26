@@ -1,3 +1,6 @@
+> **Historical (2026-11-24 snapshot).** Audits the pre-unification codebase; most modules it cites were
+> removed. Current design: `docs/ARCHITECTURE.md`.
+
 # Everstate / Everstate codebase audit: memory, learning, evaluation
 
 Scope: read-only audit of the repository root. Snapshot date 2026-11-24. All citations are `path:line` relative to the repo root, against the working tree as found. Line ranges are approximate to within a few lines; symbol names are given so they can be located with grep.

@@ -8,7 +8,9 @@ import pytest
 
 from everstate import Settings
 from everstate.registry import BuildContext, registry
-from everstate.testing import check_cache, check_events, check_index, check_store
+from everstate.testing import (
+    check_cache, check_directory, check_events, check_index, check_store, check_store_concurrency,
+)
 
 from .conftest import REDIS_UP, REDIS_URL
 
@@ -37,6 +39,16 @@ async def test_store_contract(name):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
+async def test_store_concurrency_contract(name):
+    await _run("store", name, check_store_concurrency)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+async def test_directory_contract(name):
+    await _run("directory", name, check_directory)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
 async def test_index_contract(name):
     await _run("index", name, check_index)
 
@@ -51,17 +63,19 @@ async def test_events_contract(name):
     await _run("events", name, check_events)
 
 
-async def test_redis_query_engine_contract_when_available():
-    """Memorystore for Valkey / Redis Stack path: runs only if the server exposes FT.*."""
+@pytest.mark.parametrize("backend,modules", [("query_engine", {"search", "ft", "valkey-search"}),
+                                             ("vectorset", {"vectorset"})])
+async def test_redis_vector_backends_contract_when_available(backend, modules):
+    """Both Redis vector engines (Query Engine FT.* and Redis 8 Vector Sets), when the server has them."""
     if not REDIS_UP:
         pytest.skip("no Redis")
     import redis
 
-    modules = {m[b"name"].decode().lower() for m in redis.Redis.from_url(REDIS_URL).module_list()}
-    if not modules & {"search", "ft", "valkey-search"}:
-        pytest.skip("Redis server has no Query Engine (FT.*); Vector Sets path is covered above")
+    available = {m[b"name"].decode().lower() for m in redis.Redis.from_url(REDIS_URL).module_list()}
+    if not available & modules:
+        pytest.skip(f"Redis server lacks {backend}")
     s = _settings()
-    s.redis.vector_backend = "query_engine"
+    s.redis.vector_backend = backend
     ctx = BuildContext()
     try:
         await check_index(registry.build("index", "redis", s, ctx))

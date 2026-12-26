@@ -48,6 +48,7 @@ async def test_paraphrase_retrieval_top1(profile):
         pytest.skip("Redis not available")
     settings = make_settings(profile, embedder="ollama")
     settings.embedding.dimensions = 768
+    settings.recall.min_similarity = 0.0    # ranking only; the relevance floor is tested below
     async with Everstate.from_settings(settings) as es:
         for key, text in FACTS.items():
             await es.remember(TENANT, ACTOR, scope=USER, key=key, content=text, kind=MemoryKind.FACT)
@@ -56,3 +57,26 @@ async def test_paraphrase_retrieval_top1(profile):
             r = await es.recall(TENANT, question, scopes=[USER], k=1, use_cache=False)
             correct += bool(r.memories) and r.memories[0].memory.key == key
         assert correct >= 4, f"semantic top-1 {correct}/5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["local", pytest.param("redis", marks=pytest.mark.redis)])
+async def test_relevance_floor_answers_questions_and_leaves_unrelated_ones_empty(profile):
+    """The manual-test case: with 8 profile memories, every answerable question finds its memory
+    and an unrelated one (blood group) returns nothing, with the calibrated EmbeddingGemma floor."""
+    from benchmarks.datasets import PROFILE, PROFILE_NEGATIVES
+
+    if profile == "redis" and not REDIS_UP:
+        pytest.skip("Redis not available")
+    settings = make_settings(profile, embedder="ollama")
+    settings.embedding.dimensions = 768
+    async with Everstate.from_settings(settings) as es:
+        assert es.describe()["recall_weights"]["min_similarity_source"] == "calibrated"
+        for key, text, _ in PROFILE:
+            await es.remember(TENANT, ACTOR, scope=USER, key=key, content=text, kind=MemoryKind.FACT)
+        for key, _, question in PROFILE:
+            r = await es.recall(TENANT, question, scopes=[USER], use_cache=False)
+            assert r.memories and r.memories[0].memory.key == key, question
+        assert not (await es.recall(TENANT, "What is my blood group?", scopes=[USER], use_cache=False)).memories
+        empty = [not (await es.recall(TENANT, q, scopes=[USER], use_cache=False)).memories for q in PROFILE_NEGATIVES]
+        assert sum(empty) >= 12, f"only {sum(empty)}/{len(empty)} unrelated questions returned nothing"

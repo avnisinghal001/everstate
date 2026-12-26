@@ -82,7 +82,19 @@ def extract_candidates(text: str) -> list[dict[str, Any]]:
     return list(found.values())
 
 
+_INTERVIEW_QUESTIONS = (
+    "What is your primary role, and what do you spend most of your day on?",
+    "Which languages, databases or tools do you rely on most?",
+    "Do you prefer fast iterative prototyping or careful upfront design?",
+    "Is there anything agents should always or never do when working with you?",
+    "What time zone do you work in, and how do you like answers formatted?",
+)
+
+
 class OfflineLLM:
+    """Deterministic stand-in. JSON requests get rule-based memory extraction; chat requests get
+    an honest offline reply that lists recalled memory (or the next interview question)."""
+
     model_id = "offline-rules-v1"
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
@@ -90,8 +102,16 @@ class OfflineLLM:
         if request.json_schema is not None:
             payload = {"memories": extract_candidates(text)}
             return LLMResponse(text=json.dumps(payload), model_id=self.model_id, finish_reason="stop")
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("- ")]
-        answer = "\n".join(lines[:5]) or "No live model is connected (offline mode)."
+        if request.metadata.get("mode") == "interview":
+            asked = sum(1 for ln in text.splitlines() if ln.startswith("assistant:"))
+            answer = f"Thanks. {_INTERVIEW_QUESTIONS[asked % len(_INTERVIEW_QUESTIONS)]}"
+            return LLMResponse(text=answer, model_id=self.model_id, finish_reason="stop")
+        recalled = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("- [")]
+        if recalled:
+            answer = "Offline mode (no language model connected). Relevant memory:\n" + "\n".join(recalled[:5])
+        else:
+            answer = ("Offline mode (no language model connected): nothing relevant in memory yet. "
+                      "This conversation is recorded; end the session to extract memories from it.")
         return LLMResponse(text=answer, model_id=self.model_id, finish_reason="stop")
 
 
