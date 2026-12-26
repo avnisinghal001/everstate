@@ -160,6 +160,8 @@ export interface ImportResult {
   active: number;
   proposed: number;
   unchanged: number;
+  /** Items not written because a later item in the same request targets the same (scope, key). */
+  replaced_in_file: number;
   errors: Array<{ index: number; error: string }>;
   stopped: { index: number; error: string } | null;
 }

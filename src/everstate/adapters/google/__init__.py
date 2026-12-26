@@ -1,4 +1,4 @@
-"""Google Cloud adapters (install with `pip install everstate[gcp]`).
+"""Google Cloud adapters (install the `gcp` extra: `uv sync --extra gcp` in the clone).
 
     vertex   Vertex AI embeddings (gemini-embedding-001 / -2, text-embedding-005) and Gemini generation
              through the google-genai SDK; optional Gemini + Google Search researcher

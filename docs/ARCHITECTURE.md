@@ -85,6 +85,8 @@ remember: normalize → embed → persist → index → invalidate → emit
 the store reads the ACTIVE rows for `(tenant, scope, key)` and applies
 `domain/versioning.py:plan_versioned_write`:
 
+- a new write whose id is already stored → no-op that returns the stored row (create-once; same id with
+  different content raises `Conflict`). Imports derive proposal ids from their content to get this;
 - identical content to the ACTIVE row → no-op (dedupe);
 - otherwise the ACTIVE row becomes SUPERSEDED and the new row is version n+1 with `supersedes`;
 - `expect=PROPOSED` (promotion) must still find a PROPOSED row, so double promotion raises `Conflict`.
@@ -108,7 +110,9 @@ a stale index can hide a memory but can never return a superseded, deleted, expi
 out-of-scope one.
 
 **Cache coherence.** Each write replaces the tenant's random *generation token*, which is part
-of every recall-cache key. Invalidation therefore costs O(1), and a lost or evicted token can
+of every recall-cache key. The key also fingerprints the recall rules in force (effective relevance floor, scoring
+weights, candidate pool), so raising the floor, or another instance configured differently on the same cache,
+never serves an entry computed under other rules. Invalidation therefore costs O(1), and a lost or evicted token can
 never resurrect old entries. The cache is wrapped in `SafeCache`: if Redis fails, reads become
 misses and writes become no-ops. The bump is retried briefly, and failures are logged and
 counted in `/api/v2/health` (`cache_invalidation_failures`).
@@ -126,18 +130,23 @@ cache hit.
 still go through `index`, `invalidate` and `emit` before the error is raised to the caller. A failed
 `memory.written` audit append is logged and never turns a committed write into a reported failure.
 
-**Imports are retry-safe.** `POST /api/v2/import` (`MemoryService.import_memories`) handles each item on its own:
-- An invalid or forbidden item is reported with its index in `errors`; the file is not rejected as a whole.
-- An item already present is counted as `unchanged`, not written again. For a direct write that means an identical
-  ACTIVE memory. For a proposal it means an identical ACTIVE memory or pending proposal, so a re-import does not
-  queue a second copy of every proposal.
-- An infrastructure failure (embedder or store unavailable) stops the request at that item and is returned in
-  `stopped`. Everything before it is committed, so retrying the whole file imports only what is missing.
+**Imports are idempotent, also under concurrency.** `POST /api/v2/import` (`MemoryService.import_memories`):
+- Each item is validated on its own and strictly: key, content, scope, scope id and kind must be strings,
+  confidence a real number. An invalid or forbidden item is reported with its index in `errors`.
+- Several items for one `(scope, key)` slot: the last one wins and the earlier ones are counted in
+  `replaced_in_file`, so a file never writes intermediate versions. The dashboard applies the same rule across
+  its 25-item requests.
+- Direct writes rely on the store's atomic dedupe: an identical ACTIVE memory makes the write a no-op (`unchanged`).
+- Proposals get an id derived from `(tenant, scope, kind, key, content)`, and the create-once rule above writes
+  each id at most once. Concurrent imports, on one instance or many, therefore queue a proposal once, and a
+  proposal already promoted or rejected is not queued again.
+- An infrastructure failure stops the request at that item (`stopped`). Everything before it is committed, so
+  retrying the whole file imports only what is missing.
 
-The dashboard sends 25 memories per request and shows progress, so no request runs long enough to hit a proxy
-timeout. Transcript imports tag every turn with the import's content hash and position, and a retry skips the
-turns an earlier attempt already stored. That check is not atomic: two concurrent imports of the same transcript
-can still both write.
+Transcript imports tag every turn with the import's content hash and position, and skip turns already stored.
+The check-then-append runs under a short lease on `(session, import id)`, claimed through the atomic
+`Directory.update`. A concurrent import of the same transcript gets `Conflict` (409) instead of interleaving,
+and can be retried. Deleting a session removes its turns, so the same transcript can be imported into it again.
 
 ## Read path
 
@@ -156,12 +165,18 @@ Losers come back as `suppressed`, with the reason.
 **Relevance floor.** `score` drops every candidate whose cosine similarity is below a floor, so an
 unanswerable question returns nothing instead of the k least-irrelevant memories. Similarity scales
 differ widely between embedding models, so the floor is calibrated per model family
-(`config.CALIBRATED_MIN_SIMILARITY`): it is the threshold that maximises Youden's J (answers kept plus
-unanswerable questions left empty) on the benchmark's 48 answerable and 56 unanswerable questions.
-For EmbeddingGemma it is 0.32: 83% of answers are kept and 82% of unanswerable questions return
-nothing (the previous global 0.1 kept 100% but left only 2% empty). The 17% it loses are indirect
-questions whose answer needs inference (a steakhouse question against "Ada is vegetarian", cosine 0.25).
-A bi-encoder cannot separate those from near-miss unanswerable questions. Models without an entry
+(`config.CALIBRATED_MIN_SIMILARITY`): it is the threshold that maximises Youden's J (relevant memories kept
+plus unanswerable questions left empty) on the benchmark's calibration questions. For EmbeddingGemma it is
+0.32. On a held-out set (another person and workplace, written separately) it keeps 56% of relevant memories,
+including every direct one, and leaves 82–86% of unanswerable questions empty. The previous global 0.1 left 4% empty.
+
+The gap is indirect questions, whose answer needs inference (a dinner question against a vegetarian preference).
+Half of the held-out ones are missed. A relevance study (`docs/PROGRESS.md`) tried a recalibrated floor, a separate
+floor for the best match, a cut relative to the best match, kind-specific floors, the memory key as the embedding
+title, and another query prompt. Everything that cut irrelevant context also lost valid matches on the held-out
+set, and nothing recovered indirect matches without flooding unrelated questions: 72–81% of unanswerable questions
+have a best match above the 0.20 such answers score. Telling them apart needs a reasoning step (an LLM or
+cross-encoder reranker), which is on the roadmap. Models without an entry
 (Vertex `gemini-embedding-001`, OpenAI-compatible) keep the permissive 0.1 until someone calibrates
 them with `python -m benchmarks.run --suites relevance`. `EVERSTATE_RECALL_MIN_SIMILARITY` overrides
 the floor. The System page shows the effective floor and its source.

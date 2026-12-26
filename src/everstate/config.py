@@ -121,9 +121,11 @@ class VectorDBSettings(BaseModel):
 # A model without an entry uses DEFAULT_MIN_SIMILARITY, which filters only near-orthogonal noise;
 # calibrate it the same way and set EVERSTATE_RECALL_MIN_SIMILARITY (an explicit value always wins).
 CALIBRATED_MIN_SIMILARITY: dict[str, float] = {
-    # 2026-12-26, 48 answerable / 56 unanswerable questions: keeps 83% of answers and leaves 82% of
-    # unanswerable questions empty (0.1 kept 100% but left 2% empty). Indirect questions whose
-    # answer needs inference ("steakhouse?" -> "vegetarian", cosine 0.25) are the 17% it drops.
+    # 2026-12-26. Calibration (67 relevant pairs, 56 unanswerable): Youden-optimal at 0.32-0.34 (J 0.565 /
+    # 0.568, a tie; the lower floor keeps answers). Held-out set, never used to choose: 56% of relevant
+    # memories found (every direct one, half of the indirect ones), 82-86% of unanswerable questions
+    # empty; 0.1 found 75-94% but left 4% empty. Indirect answers score ~0.2, where 72-81% of
+    # unanswerable questions also have a match, so no similarity floor recovers them (docs/PROGRESS.md).
     "embeddinggemma": 0.32,
 }
 DEFAULT_MIN_SIMILARITY = 0.1

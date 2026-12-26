@@ -29,6 +29,14 @@ One engine, one service. Breaking changes throughout (there were no production u
   of the computation that filled it.
 - **Imports:** validated per item, safe to retry (already-present memories, pending proposals
   and transcript turns are skipped), with progress and partial results in the dashboard.
+- **Concurrent-safe imports:** imported proposals are created at most once (content-derived ids plus a
+  create-once rule in the shared write plan), transcript imports take a short lease (409 for a concurrent
+  duplicate), the last value per key wins within a file, and import fields are validated strictly.
+- **Recall cache keys** include the effective relevance floor and scoring settings.
+- **Relevance study:** calibration and held-out question sets (direct, indirect, multi-memory, unanswerable)
+  in the benchmark; the EmbeddingGemma floor stays at 0.32 (no similarity rule recovered indirect matches).
+- **Landing site:** the Get started, Frameworks and Roadmap sections and the hero diagram restored from the
+  deployed site, with every claim, command and example corrected and verified against the code.
 - **Durability reporting:** in-memory storage, a process-local cache and stand-in models are
   reported separately, and Redis persistence (AOF/RDB) is probed, so an offline LLM is no longer
   reported as data loss. Embedding timeouts scale with batch size.

@@ -39,7 +39,7 @@ try:
     from google.cloud import spanner
     from google.cloud.spanner_v1 import JsonObject, KeySet, param_types
 except ImportError as exc:  # pragma: no cover
-    raise AdapterUnavailable("Spanner adapters need `pip install everstate[gcp]` (google-cloud-spanner)") from exc
+    raise AdapterUnavailable("Spanner adapters need the `gcp` extra (`uv sync --extra gcp`; google-cloud-spanner)") from exc
 
 COLUMNS = (
     "TenantId", "MemoryId", "ScopeKey", "ScopeLevel", "Kind", "MemKey", "Content", "Confidence",

@@ -1,4 +1,4 @@
-"""Consolidation ("Dream cycle"): activity events -> quarantined memory proposals.
+"""Consolidation: activity events -> quarantined memory proposals.
 
     load_events → extract (LLM, JSON schema) → ground → gate → dedupe → propose
 

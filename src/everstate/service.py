@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import hashlib
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
 from everstate.domain import (
     AGENT, API_KEY, GLOBAL_TENANT, TEAM, Agent, ApiKey, Conflict, DeletionReceipt, Event, Forbidden, Memory,
-    MemoryKind, MemoryStatus, NotFound, RecallResult, Scope, ScopeLevel, Team, valid_id,
+    MemoryKind, MemoryStatus, NotFound, Provenance, RecallResult, Scope, ScopeLevel, Team, valid_id,
 )
 from everstate.domain.checkpoint import CHECKPOINT_KIND, Checkpoint, checkpoint_id
 from everstate.domain.directory import create_once, live, retire
@@ -54,6 +55,19 @@ class ChatTurn:
     events: list[str] = field(default_factory=list)
 
 
+IMPORT_LEASE_KIND = "transcript_import_lease"
+IMPORT_LEASE_SECONDS = 60.0
+
+
+def claim_import(doc: Mapping[str, Any] | None, *, token: str, lease_seconds: float,
+                 now: float | None = None) -> dict[str, Any]:
+    """`Directory.update` body: take the lease unless another unexpired holder has it."""
+    now = time.time() if now is None else now
+    if doc and float(doc.get("expires_at", 0)) > now and doc.get("token") != token:
+        raise Conflict("this transcript is already being imported into the session; retry in a moment")
+    return {"token": token, "expires_at": now + lease_seconds}
+
+
 @dataclass(frozen=True)
 class ImportItem:
     """One memory of an export file (`everstate.memories.v1`), validated on its own so a bad item
@@ -67,28 +81,29 @@ class ImportItem:
     confidence: float
 
     @classmethod
-    def parse(cls, raw: Mapping[str, Any]) -> "ImportItem":
+    def parse(cls, raw: Any) -> "ImportItem":
+        """Strict: key, content, scope, scope_id and kind must be strings (or absent where optional)
+        and confidence a real number; nothing is coerced with str(), so an object, array, number or
+        boolean in a text field is an error, not a memory reading "{'a': 1}" or "True"."""
         if not isinstance(raw, Mapping):
             raise ValueError("each memory must be an object")
-        key = str(raw.get("key") or "").strip()
-        content = " ".join(str(raw.get("content") or "").split())
-        if not key or len(key) > 200:
-            raise ValueError("key is required (at most 200 characters)")
-        if not content or len(content) > 4000:
-            raise ValueError("content is required (at most 4000 characters)")
-        try:
-            kind = MemoryKind(raw.get("kind") or MemoryKind.FACT.value)
-        except ValueError:
-            raise ValueError(f"unknown kind {raw.get('kind')!r}; use one of {[k.value for k in MemoryKind]}") from None
-        try:
-            confidence = float(raw.get("confidence", 1.0))
-        except (TypeError, ValueError):
-            raise ValueError("confidence must be a number between 0 and 1") from None
-        if not 0.0 <= confidence <= 1.0:
+        key, content = raw.get("key"), raw.get("content")
+        if not isinstance(key, str) or not key.strip() or len(key.strip()) > 200:
+            raise ValueError("key must be a non-empty string (at most 200 characters)")
+        if not isinstance(content, str) or not content.strip() or len(content) > 4000:
+            raise ValueError("content must be a non-empty string (at most 4000 characters)")
+        scope, scope_id, kind = raw.get("scope", "user"), raw.get("scope_id"), raw.get("kind", MemoryKind.FACT.value)
+        if not isinstance(scope, str):
+            raise ValueError("scope must be a string: user, org, team, agent or session")
+        if scope_id is not None and not isinstance(scope_id, str):
+            raise ValueError("scope_id must be a string")
+        if not isinstance(kind, str) or kind not in {k.value for k in MemoryKind}:
+            raise ValueError(f"unknown kind {kind!r}; use one of {[k.value for k in MemoryKind]}")
+        confidence = raw.get("confidence", 1.0)
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0.0 <= confidence <= 1.0:
             raise ValueError("confidence must be a number between 0 and 1")
-        scope_id = raw.get("scope_id")
-        return cls(scope=str(raw.get("scope") or "user"), scope_id=str(scope_id) if scope_id else None, key=key,
-                   content=content, kind=kind, confidence=confidence)
+        return cls(scope=scope or "user", scope_id=scope_id or None, key=key.strip(),
+                   content=" ".join(content.split()), kind=MemoryKind(kind), confidence=float(confidence))
 
 
 class MemoryService:
@@ -187,41 +202,68 @@ class MemoryService:
             source=source, status=decision.status or MemoryStatus.PROPOSED)
         return memory, decision
 
-    async def import_memories(self, items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        """Write the memories of an export file, item by item, so the import is safe to retry.
+    async def import_memories(self, items: Sequence[Any]) -> dict[str, Any]:
+        """Write the memories of an export file so that importing it is idempotent and safe to
+        retry or run concurrently, on one instance or many.
 
-        * An invalid or forbidden item is reported in `errors` (with its index) and skipped.
-        * An item already present is counted as `unchanged`, not written again: an identical
-          ACTIVE memory for ACTIVE writes; an identical ACTIVE memory or pending proposal for
-          proposals (so re-importing a file does not queue every proposal twice).
-        * An infrastructure failure (embedder or store unavailable) stops the import at that item.
-          `stopped` names it; everything before it is committed, so retrying the whole file
+        * Each item is validated on its own; an invalid or forbidden one is reported in `errors`
+          with its index and skipped.
+        * Several items for the same (scope, key) slot: the last one wins, the earlier ones are
+          counted in `replaced_in_file` and not written, so a file never adds intermediate versions.
+        * Direct (ACTIVE) writes: an identical ACTIVE memory makes the write a no-op (`unchanged`);
+          the store decides this atomically.
+        * Proposals get an id derived from (tenant, scope, kind, key, content), and the store
+          writes an id at most once (`plan_versioned_write`). Concurrent or repeated imports of the
+          same proposal therefore queue it once, and a proposal that was already reviewed (promoted
+          or rejected) is not queued again. A proposal identical to an ACTIVE memory is skipped.
+        * An infrastructure failure (embedder or store unavailable) stops the import at that item;
+          `stopped` names it. Everything before it is committed, so retrying the whole file
           imports only what is missing.
         """
-        out: dict[str, Any] = {"active": 0, "proposed": 0, "unchanged": 0, "errors": [], "stopped": None}
+        out: dict[str, Any] = {"active": 0, "proposed": 0, "unchanged": 0, "replaced_in_file": 0,
+                               "errors": [], "stopped": None}
+        planned: list[tuple[int, ImportItem, Scope, MemoryStatus]] = []
         for i, raw in enumerate(items):
             try:
                 item = ImportItem.parse(raw)
                 scope = self.scope(item.scope, item.scope_id)
                 decision = await self.check(Action.WRITE, scope)
-                status = decision.status or MemoryStatus.PROPOSED
-                if await self._already_present(scope, item, status):
-                    out["unchanged"] += 1
-                    continue
-                await self.remember(scope=scope, key=item.key, content=item.content, kind=item.kind,
-                                    confidence=item.confidence, source="import")
-                out["proposed" if status is MemoryStatus.PROPOSED else "active"] += 1
+                planned.append((i, item, scope, decision.status or MemoryStatus.PROPOSED))
             except (Forbidden, ValueError) as exc:
                 out["errors"].append({"index": i, "error": str(exc)})
             except Exception as exc:  # noqa: BLE001 - infrastructure: stop, report progress, let the caller retry
                 out["stopped"] = {"index": i, "error": f"{type(exc).__name__}: {exc}"[:300]}
                 break
+        last = {(scope.key, item.key): i for i, item, scope, _ in planned}
+        for i, item, scope, status in planned:
+            if last[(scope.key, item.key)] != i:
+                out["replaced_in_file"] += 1
+                continue
+            try:
+                written = await self._import_one(item, scope, status)
+            except Exception as exc:  # noqa: BLE001 - as above
+                out["stopped"] = {"index": i, "error": f"{type(exc).__name__}: {exc}"[:300]}
+                break
+            out[("proposed" if status is MemoryStatus.PROPOSED else "active") if written else "unchanged"] += 1
+        out["errors"].sort(key=lambda e: e["index"])
         return out
 
-    async def _already_present(self, scope: Scope, item: "ImportItem", status: MemoryStatus) -> bool:
-        statuses = [MemoryStatus.ACTIVE] if status is MemoryStatus.ACTIVE else [MemoryStatus.ACTIVE, MemoryStatus.PROPOSED]
-        rows = await self.es.rt.store.find(self.tenant, scopes=[scope], key=item.key, statuses=statuses, limit=200)
-        return any(m.kind is item.kind and m.content == item.content for m in rows)
+    async def _import_one(self, item: ImportItem, scope: Scope, status: MemoryStatus) -> bool:
+        """Write one imported memory; True if it was written, False if it was already present."""
+        fields: dict[str, Any] = {}
+        if status is MemoryStatus.PROPOSED:
+            active = await self.es.rt.store.find(self.tenant, scopes=[scope], key=item.key,
+                                                 statuses=[MemoryStatus.ACTIVE], limit=50)
+            if any(m.kind is item.kind and m.content == item.content for m in active):
+                return False
+            digest = hashlib.sha256("\x00".join(
+                ["import", self.tenant, scope.key, item.kind.value, item.key, item.content]).encode()).hexdigest()
+            fields["id"] = f"mem_{digest[:32]}"
+        memory = Memory(tenant_id=self.tenant, scope=scope, kind=item.kind, key=item.key, content=item.content,
+                        confidence=item.confidence, provenance=Provenance(source="import", actor=self.email),
+                        status=status, **fields)
+        (stored,) = await self.es.remember_many(self.tenant, self.email, [memory])
+        return stored.id == memory.id and stored.created_at == memory.created_at
 
     async def recall(self, query: str, *, k: int | None = None, teams: Sequence[str] | None = None,
                      agents: Sequence[str] | None = None, session: str | None = None, include_org: bool = True,
@@ -291,17 +333,30 @@ class MemoryService:
                                      **payload)
 
     async def import_transcript(self, *, session: str, content: str, fmt: Format = "auto") -> tuple[int, str]:
-        """Append a transcript's turns to a session. Safe to retry: every turn carries the import's
-        id (a hash of the content) and its position, and turns already stored by an earlier attempt
-        of the same import are skipped. Returns (turns in the transcript, detected format)."""
+        """Append a transcript's turns to a session, at most once each.
+
+        Every turn carries the import's id (a hash of the content) and its position; turns an
+        earlier attempt already stored are skipped, so a retry after a failure completes the
+        import. The check-then-append runs under a short lease on (session, import id), claimed
+        through the atomic `Directory.update`: a concurrent import of the same transcript, on this
+        instance or another, gets Conflict (HTTP 409) instead of interleaving, and can simply be
+        retried. Returns (turns in the transcript, detected format)."""
         turns, detected = parse(content, fmt)
+        key = self.principal.session_key(session)
         import_id = hashlib.sha256(f"{detected}\n{content.strip()}".encode()).hexdigest()[:16]
-        stored = await self.es.rt.events.read(self.tenant, kinds=["observation"], actor=self.email,
-                                              session_id=self.principal.session_key(session), limit=50_000)
-        done = {e.payload.get("turn") for e in stored if e.payload.get("import_id") == import_id}
-        for n, t in enumerate(turns):
-            if n not in done:
-                await self.observe(t.text, session=session, role=t.role, source="import", import_id=import_id, turn=n)
+        lock, token = hashlib.sha256(f"{key}\x00{import_id}".encode()).hexdigest()[:48], uuid.uuid4().hex
+        await self.es.rt.directory.update(self.tenant, IMPORT_LEASE_KIND, lock, lambda doc: claim_import(
+            doc, token=token, lease_seconds=IMPORT_LEASE_SECONDS + 0.1 * len(turns)))
+        try:
+            stored = await self.es.rt.events.read(self.tenant, kinds=["observation"], actor=self.email,
+                                                  session_id=key, limit=50_000)
+            done = {e.payload.get("turn") for e in stored if e.payload.get("import_id") == import_id}
+            for n, t in enumerate(turns):
+                if n not in done:
+                    await self.observe(t.text, session=session, role=t.role, source="import", import_id=import_id, turn=n)
+        finally:
+            await self.es.rt.directory.update(self.tenant, IMPORT_LEASE_KIND, lock,
+                                              lambda doc: None if doc and doc.get("token") == token else doc)
         return len(turns), detected
 
     async def sessions(self, limit: int = 100) -> list[dict[str, Any]]:

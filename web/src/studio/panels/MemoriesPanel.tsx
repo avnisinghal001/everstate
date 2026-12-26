@@ -22,6 +22,20 @@ import { DetailRow, EmptyPanel, ErrorNote, MemoryCard, ScopeTag, statusTone, typ
 
 const IMPORT_CHUNK = 25;   // memories per request
 
+/** Keep only the last item per (scope, scope id, key), with its index in the file (same rule as the server). */
+function lastPerSlot(items: unknown[]): Array<{ item: unknown; index: number }> {
+  const slot = (item: unknown, index: number): string => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return `#${index}`;   // invalid: the server reports it
+    const { scope = "user", scope_id, key } = item as Record<string, unknown>;
+    if (typeof key !== "string" || typeof scope !== "string") return `#${index}`;
+    const id = scope === "user" || scope === "org" ? "" : String(scope_id ?? "");
+    return JSON.stringify([scope, id, key.trim()]);
+  };
+  const last = new Map<string, number>();
+  items.forEach((item, index) => last.set(slot(item, index), index));
+  return items.map((item, index) => ({ item, index })).filter(({ item, index }) => last.get(slot(item, index)) === index);
+}
+
 const KINDS: MemoryKind[] = ["fact", "preference", "guardrail", "procedure", "episode"];
 const STATUSES = ["active", "proposed", "superseded", "rejected", "all"] as const;
 type Status = (typeof STATUSES)[number];
@@ -239,6 +253,10 @@ export function MemoriesPanel({ onChange }: PanelProps) {
       toast("error", "Not a valid export file", errorMessage(cause));
       return;
     }
+    // The server applies "last value wins" per (scope, key) within a request; do the same across
+    // the whole file first, so a key repeated in different chunks adds no intermediate versions.
+    const kept = lastPerSlot(items);
+    const replaced = items.length - kept.length;
     // Small requests: progress is visible, no request runs long enough to hit a proxy timeout, and a
     // failure stops at a known item. The server skips memories that are already present, so
     // retrying the whole file after a failure is safe.
@@ -246,26 +264,28 @@ export function MemoriesPanel({ onChange }: PanelProps) {
     const errors: Array<{ index: number; error: string }> = [];
     let stopped: string | null = null;
     setImportErrors([]);
-    setImporting({ done: 0, total: items.length });
+    setImporting({ done: 0, total: kept.length });
     try {
-      for (let start = 0; start < items.length && !stopped; start += IMPORT_CHUNK) {
-        const chunk = items.slice(start, start + IMPORT_CHUNK);
+      for (let start = 0; start < kept.length && !stopped; start += IMPORT_CHUNK) {
+        const chunk = kept.slice(start, start + IMPORT_CHUNK);
+        const original = (i: number) => chunk[i].index;            // index in the pasted file
         try {
-          const res = await api.memories.import(chunk);
+          const res = await api.memories.import(chunk.map((c) => c.item));
           totals.active += res.active;
           totals.proposed += res.proposed;
           totals.unchanged += res.unchanged;
-          errors.push(...res.errors.map((e) => ({ index: start + e.index, error: e.error })));
-          if (res.stopped) stopped = `item ${start + res.stopped.index + 1}: ${res.stopped.error}`;
-          setImporting({ done: start + (res.stopped ? res.stopped.index : chunk.length), total: items.length });
+          errors.push(...res.errors.map((e) => ({ index: original(e.index), error: e.error })));
+          if (res.stopped) stopped = `item ${original(res.stopped.index) + 1}: ${res.stopped.error}`;
+          setImporting({ done: start + (res.stopped ? res.stopped.index : chunk.length), total: kept.length });
         } catch (cause) {
-          stopped = `items ${start + 1}–${start + chunk.length}: ${errorMessage(cause)}`;
+          stopped = `items ${original(0) + 1}–${original(chunk.length - 1) + 1}: ${errorMessage(cause)}`;
         }
       }
     } finally {
       setImporting(null);
     }
-    const summary = `${totals.active} active, ${totals.proposed} proposed, ${totals.unchanged} already present`;
+    const summary = `${totals.active} active, ${totals.proposed} proposed, ${totals.unchanged} already present` +
+      (replaced ? `, ${replaced} replaced by a later value for the same key` : "");
     if (stopped) {
       toast("error", "Import stopped", `At ${stopped}. Imported so far: ${summary}. Retrying the file is safe: memories already imported are skipped.`);
     } else if (errors.length) {

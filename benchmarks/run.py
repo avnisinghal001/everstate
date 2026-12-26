@@ -40,8 +40,9 @@ from typing import Any
 from everstate import Everstate, MemoryKind, Scope, Settings, __version__
 from everstate.ports import LLMRequest, LLMResponse
 
-from .datasets import (CONSOLIDATION_CANDIDATES, CONSOLIDATION_LOG, NEGATIVES, ORG_TONE, PRECEDENCE, PROFILE,
-                       PROFILE_NEGATIVES, TARGETS, distractors)
+from .datasets import (CALIBRATION_MULTI, CONSOLIDATION_CANDIDATES, CONSOLIDATION_LOG, HELDOUT_MEMORIES, HELDOUT_NEGATIVES,
+                       HELDOUT_QUESTIONS, NEGATIVES, ORG_TONE, PRECEDENCE, PROFILE, PROFILE_INDIRECT, PROFILE_NEGATIVES,
+                       TARGETS, distractors)
 
 RESULTS = pathlib.Path(__file__).parent / "results"
 TENANT, ACTOR = "bench", "bench@everstate.dev"
@@ -107,90 +108,115 @@ async def quality(es: Everstate) -> dict[str, Any]:
 
 
 PREVIOUS_DEFAULT_FLOOR = 0.1   # the single global floor used for every model before calibration
+Question = tuple[str, frozenset[str], str]   # (question, relevant memory keys, type: direct / indirect / multi)
 
 
-async def _relevance_set(es: Everstate, tenant: str, scope: Scope, answerable: list[tuple[str, str]],
+async def _relevance_set(es: Everstate, tenant: str, scope: Scope, answerable: list[Question],
                          unanswerable: list[str]) -> dict[str, Any]:
-    """Recall through the engine at its effective floor, and record raw similarities (floor 0) so
-    other floors can be evaluated exactly as the Score stage applies them (sim >= floor, then top k)."""
-    recall_settings = es.rt.settings.recall
-    engine = {"answered": 0, "at1": 0, "noise": 0, "empty": 0, "neg_noise": 0}
-    for key, question in answerable:
-        keys = [sm.memory.key for sm in (await es.recall(tenant, question, scopes=[scope], use_cache=False)).memories]
-        engine["answered"] += key in keys
-        engine["at1"] += bool(keys) and keys[0] == key
-        engine["noise"] += len([x for x in keys if x != key])
-    for question in unanswerable:
-        n = len((await es.recall(tenant, question, scopes=[scope], use_cache=False)).memories)
-        engine["empty"] += n == 0
-        engine["neg_noise"] += n
+    """Recall every question through the engine at its effective floor (recall cache off), and
+    record raw similarities (floor 0) so other floors are evaluated exactly as `score` applies
+    them (similarity >= floor, then the top k)."""
+    recall_settings, latencies = es.rt.settings.recall, []
+
+    async def keys(question: str, **kw: Any) -> list[tuple[float, str]]:
+        res = await es.recall(tenant, question, scopes=[scope], use_cache=False, **kw)
+        latencies.append(res.latency_ms)
+        return [(sm.similarity, sm.memory.key) for sm in res.memories]
+
+    engine = [([k for _, k in await keys(q)], rel, typ) for q, rel, typ in answerable]
+    engine_neg = [len(await keys(q)) for q in unanswerable]
     configured, recall_settings.min_similarity = recall_settings.min_similarity, 0.0
     try:
-        raw_pos = [(key, [(sm.similarity, sm.memory.key) for sm in
-                          (await es.recall(tenant, q, scopes=[scope], k=50, use_cache=False)).memories])
-                   for key, q in answerable]
-        raw_neg = [[(sm.similarity, sm.memory.key) for sm in
-                    (await es.recall(tenant, q, scopes=[scope], k=50, use_cache=False)).memories]
-                   for q in unanswerable]
+        raw = {"k": recall_settings.k, "pos": [(await keys(q, k=50), rel, typ) for q, rel, typ in answerable],
+               "neg": [await keys(q, k=50) for q in unanswerable]}
     finally:
         recall_settings.min_similarity = configured
-    npos, nneg = len(answerable), len(unanswerable)
-    return {
-        "answerable": npos, "unanswerable": nneg,
-        "engine": {"answer_returned": round(engine["answered"] / npos, 3), "answer_returned_ci95": wilson(engine["answered"], npos),
-                   "answer_at_1": round(engine["at1"] / npos, 3),
-                   "unrelated_per_answerable": round(engine["noise"] / npos, 2),
-                   "unanswerable_empty": round(engine["empty"] / nneg, 3),
-                   "unanswerable_empty_ci95": wilson(engine["empty"], nneg),
-                   "memories_per_unanswerable": round(engine["neg_noise"] / nneg, 2)},
-        "_raw": {"pos": raw_pos, "neg": raw_neg, "k": recall_settings.k},
-    }
+    out = {"answerable": len(answerable), "unanswerable": len(unanswerable),
+           "engine": _metrics(engine, engine_neg),
+           "recall_latency_ms": {"p50": pct(latencies, .5), "p95": pct(latencies, .95)}}
+    return {**out, "_raw": raw}
+
+
+def _metrics(pos: list[tuple[list[str], frozenset[str], str]], neg_counts: list[int]) -> dict[str, Any]:
+    """Context quality: a relevant memory missed and an irrelevant one returned count the same (F1)."""
+    tp = fn = fp = hit = complete = 0
+    by_type: dict[str, list[int]] = {}
+    for got, rel, typ in pos:
+        found = len(set(got) & rel)
+        tp, fn, fp = tp + found, fn + len(rel) - found, fp + len(set(got) - rel)
+        hit, complete = hit + (found > 0), complete + (found == len(rel))
+        t = by_type.setdefault(typ, [0, 0])
+        t[0], t[1] = t[0] + found, t[1] + len(rel)
+    fp_neg = sum(neg_counts)
+    return {"f1": round(2 * tp / (2 * tp + fp + fp_neg + fn), 3) if tp else 0.0,
+            "answer_recall": round(tp / (tp + fn), 3), "answer_recall_ci95": wilson(tp, tp + fn),
+            "precision": round(tp / (tp + fp + fp_neg), 3) if tp + fp + fp_neg else 0.0,
+            "recall_by_type": {k: round(a / b, 3) for k, (a, b) in sorted(by_type.items())},
+            "question_hit": round(hit / len(pos), 3), "all_relevant_found": round(complete / len(pos), 3),
+            "unrelated_per_answerable": round(fp / len(pos), 2),
+            "unanswerable_empty": round(sum(n == 0 for n in neg_counts) / len(neg_counts), 3),
+            "unanswerable_empty_ci95": wilson(sum(n == 0 for n in neg_counts), len(neg_counts)),
+            "memories_per_unanswerable": round(fp_neg / len(neg_counts), 2)}
 
 
 def _at_floor(raw: dict[str, Any], floor: float) -> dict[str, Any]:
-    k, pos, neg = raw["k"], raw["pos"], raw["neg"]
-    kept = [(key, [kk for s, kk in hits if s >= floor][:k]) for key, hits in pos]
-    returned = [min(k, sum(s >= floor for s, _ in hits)) for hits in neg]
-    return {"answer_returned": round(sum(key in keys for key, keys in kept) / len(pos), 3),
-            "unrelated_per_answerable": round(sum(len([x for x in keys if x != key]) for key, keys in kept) / len(pos), 2),
-            "unanswerable_empty": round(sum(n == 0 for n in returned) / len(neg), 3),
-            "memories_per_unanswerable": round(sum(returned) / len(neg), 2)}
+    k = raw["k"]
+    pos = [([kk for s, kk in hits if s >= floor][:k], rel, typ) for hits, rel, typ in raw["pos"]]
+    return _metrics(pos, [min(k, sum(s >= floor for s, _ in hits)) for hits in raw["neg"]])
 
 
 def youden_floor(raws: list[dict[str, Any]]) -> dict[str, Any]:
-    """The floor maximising J = (answers kept) + (unanswerable left empty) - 1 over all sets; ties
-    go to the lower floor (keep answers). A positive counts the answer's own similarity."""
-    pos = [next((s for s, kk in hits if kk == key), 0.0) for raw in raws for key, hits in raw["pos"]]
+    """The floor maximising J = (relevant memories kept) + (unanswerable questions left empty) - 1,
+    on the calibration sets only; ties go to the lower floor (keep answers)."""
+    pos = [next((s for s, kk in hits if kk == key), 0.0) for raw in raws for hits, rel, _ in raw["pos"] for key in rel]
     neg = [max((s for s, _ in hits), default=0.0) for raw in raws for hits in raw["neg"]]
     best = (-2.0, 0.0)
     for t in [i / 100 for i in range(5, 96)]:
         j = sum(p >= t for p in pos) / len(pos) + sum(n < t for n in neg) / len(neg) - 1
         if j > best[0] + 1e-9:
             best = (j, t)
-    return {"floor": best[1], "youden_j": round(best[0], 3), "answerable": len(pos), "unanswerable": len(neg)}
+    return {"floor": best[1], "youden_j": round(best[0], 3), "relevant_pairs": len(pos), "unanswerable": len(neg)}
 
 
-async def relevance(es: Everstate) -> dict[str, Any]:
+async def relevance(es: Everstate, n_distractors: int) -> dict[str, Any]:
+    """Calibration sets choose the floor; held-out sets (another person and workplace, written
+    separately) only evaluate it."""
     from everstate.config import min_similarity_for
     from everstate.domain import Memory, Provenance
 
     floor, source = min_similarity_for(es.rt.embedder.model_id, es.rt.settings.recall.min_similarity)
-    profile_tenant = f"{TENANT}-profile"
-    await es.remember_many(profile_tenant, ACTOR, [
-        Memory(tenant_id=profile_tenant, scope=USER, kind=MemoryKind.FACT, key=k, content=text,
-               provenance=Provenance("bench", ACTOR)) for k, text, _ in PROFILE])
-    sets = {
-        "targets_among_distractors": await _relevance_set(es, TENANT, USER, [(k, q) for k, _, _, q in TARGETS],
-                                                          [q for _, q in NEGATIVES]),
-        "profile": await _relevance_set(es, profile_tenant, USER, [(k, q) for k, _, q in PROFILE], PROFILE_NEGATIVES),
+
+    async def load_tenant(tenant: str, rows: list[tuple[str, str, str]]) -> None:
+        mems = [Memory(tenant_id=tenant, scope=USER, kind=MemoryKind(kind), key=k, content=text,
+                       provenance=Provenance("bench", ACTOR)) for k, kind, text in rows]
+        for i in range(0, len(mems), 200):
+            await es.remember_many(tenant, ACTOR, mems[i:i + 200])
+
+    noise = [(k, "fact", t) for k, t in distractors(n_distractors)]
+    await load_tenant(f"{TENANT}-profile", [(k, "fact", text) for k, text, _ in PROFILE])
+    await load_tenant(f"{TENANT}-heldout", list(HELDOUT_MEMORIES))
+    await load_tenant(f"{TENANT}-heldout-noise", [*HELDOUT_MEMORIES, *noise])
+    held_q = [(q, rel, typ) for typ, q, rel in HELDOUT_QUESTIONS]
+    held_n = [q for _, q in HELDOUT_NEGATIVES]
+    calibration = {
+        "targets_among_distractors": await _relevance_set(
+            es, TENANT, USER, [(q, frozenset({k}), "indirect") for k, _, _, q in TARGETS]
+            + [(q, rel, "multi") for q, rel in CALIBRATION_MULTI], [q for _, q in NEGATIVES]),
+        "profile": await _relevance_set(
+            es, f"{TENANT}-profile", USER, [(q, frozenset({k}), "direct") for k, _, q in PROFILE]
+            + [(q, rel, "indirect") for q, rel in PROFILE_INDIRECT], PROFILE_NEGATIVES),
     }
-    raws = [st.pop("_raw") for st in sets.values()]
-    calibrated = youden_floor(raws)
-    for st, raw in zip(sets.values(), raws):
+    held_out = {
+        "heldout": await _relevance_set(es, f"{TENANT}-heldout", USER, held_q, held_n),
+        "heldout_among_distractors": await _relevance_set(es, f"{TENANT}-heldout-noise", USER, held_q, held_n),
+    }
+    calibrated = youden_floor([st["_raw"] for st in calibration.values()])
+    for st in [*calibration.values(), *held_out.values()]:
+        raw = st.pop("_raw")
         st["previous_default"] = _at_floor(raw, PREVIOUS_DEFAULT_FLOOR)
         st["at_youden_floor"] = _at_floor(raw, calibrated["floor"])
     return {"floor": floor, "floor_source": source, "previous_default_floor": PREVIOUS_DEFAULT_FLOOR,
-            "youden": calibrated, "sets": sets}
+            "youden_on_calibration": calibrated, "calibration": calibration, "held_out": held_out}
 
 
 async def latency(es: Everstate, rounds: int) -> dict[str, Any]:
@@ -291,7 +317,7 @@ async def run_one(backend: str, embedder: str, dims: int, n_distractors: int, ro
         if "latency" in suites:
             out["latency"] = await latency(es, rounds)
         if "relevance" in suites:
-            out["relevance"] = await relevance(es)
+            out["relevance"] = await relevance(es, n_distractors)
         if "precedence" in suites:
             out["precedence"] = await precedence(es)
         if "consolidation" in suites:
@@ -302,25 +328,27 @@ async def run_one(backend: str, embedder: str, dims: int, n_distractors: int, ro
 
 
 def markdown_relevance(runs: list[dict[str, Any]]) -> list[str]:
-    lines = ["", "Relevance: answerable questions should return their memory, unanswerable ones nothing. "
-             "Engine = measured through recall at the effective floor; the previous global floor "
-             f"({PREVIOUS_DEFAULT_FLOOR}) is evaluated on the same raw similarities.", "",
-             "| backend | model | set | floor (source) | answer returned [95% CI] | answer @1 | unrelated per answerable | unanswerable empty [95% CI] | memories per unanswerable | with floor 0.1: answer / empty / unrelated |",
-             "|---|---|---|---|---:|---:|---:|---:|---:|---|"]
+    lines = ["", "Relevance: answerable questions (direct, indirect, several relevant memories) should return their memories,",
+             "unanswerable ones nothing. Calibration sets choose the floor; held-out sets (another person, written separately)",
+             f"only evaluate it. F1 counts a missed and an irrelevant memory equally. Floor {PREVIOUS_DEFAULT_FLOOR} = the previous global default.", "",
+             "| backend | model | set | floor | F1 | answer recall [95% CI] | indirect / multi recall | precision | unrelated per answerable | unanswerable empty [95% CI] | recall p50 | at floor 0.1: F1 / recall / empty |",
+             "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|"]
     for r in runs:
         rel = r.get("relevance")
         if not rel:
             continue
-        for name, st in rel["sets"].items():
-            e, prev = st["engine"], st["previous_default"]
-            ca, ce = e["answer_returned_ci95"], e["unanswerable_empty_ci95"]
-            lines.append(f"| {r['backend']} | {r['embedding_model']} | {name} ({st['answerable']} / {st['unanswerable']}) | "
-                         f"{rel['floor']} ({rel['floor_source']}) | {e['answer_returned']:.0%} [{ca[0]:.0%}, {ca[1]:.0%}] | "
-                         f"{e['answer_at_1']:.0%} | {e['unrelated_per_answerable']} | {e['unanswerable_empty']:.0%} [{ce[0]:.0%}, {ce[1]:.0%}] | "
-                         f"{e['memories_per_unanswerable']} | {prev['answer_returned']:.0%} / {prev['unanswerable_empty']:.0%} / {prev['unrelated_per_answerable']} |")
-        y = rel["youden"]
-        lines.append(f"| {r['backend']} | {r['embedding_model']} | Youden-optimal floor on these {y['answerable']} / {y['unanswerable']} questions | "
-                     f"{y['floor']} (J = {y['youden_j']}) | | | | | | |")
+        for group in ("calibration", "held_out"):
+            for name, st in rel[group].items():
+                e, prev = st["engine"], st["previous_default"]
+                ca, ce, bt = e["answer_recall_ci95"], e["unanswerable_empty_ci95"], e["recall_by_type"]
+                lines.append(f"| {r['backend']} | {r['embedding_model']} | {group}: {name} ({st['answerable']} / {st['unanswerable']}) | "
+                             f"{rel['floor']} ({rel['floor_source']}) | {e['f1']:.2f} | {e['answer_recall']:.0%} [{ca[0]:.0%}, {ca[1]:.0%}] | "
+                             f"{bt.get('indirect', 0):.0%} / {bt.get('multi', 0):.0%} | {e['precision']:.0%} | {e['unrelated_per_answerable']} | "
+                             f"{e['unanswerable_empty']:.0%} [{ce[0]:.0%}, {ce[1]:.0%}] | {st['recall_latency_ms']['p50']} ms | "
+                             f"{prev['f1']:.2f} / {prev['answer_recall']:.0%} / {prev['unanswerable_empty']:.0%} |")
+        y = rel["youden_on_calibration"]
+        lines.append(f"| {r['backend']} | {r['embedding_model']} | Youden-optimal floor on calibration ({y['relevant_pairs']} pairs / {y['unanswerable']}) | "
+                     f"{y['floor']} (J = {y['youden_j']}) | | | | | | | | |")
     return lines
 
 
@@ -343,7 +371,7 @@ def markdown(report: dict[str, Any]) -> str:
                      f"{q['mrr']:.2f} | {lat['query_embed_ms']['p50']} ms | "
                      f"{lat['recall_cold_ms']['p50']} / {lat['recall_cold_ms']['p95']} ms | "
                      f"{lat['recall_e2e_ms']['p50']} / {lat['recall_e2e_ms']['p95']} ms | {lat['recall_warm_ms']['p50']} ms | "
-                     f"{r['remember_per_s']:,.0f} |")
+                     f"{r['remember_per_s']:,.{1 if r['remember_per_s'] < 10 else 0}f} |")
     lines += markdown_relevance(runs)
     gov = runs[0]
     if "precedence" in gov and "consolidation" in gov:
@@ -419,9 +447,11 @@ async def main() -> None:
             if q := runs[-1].get("quality"):
                 print(f"  recall@1 {q['recall@1']:.2f}  recall@5 {q['recall@5']:.2f}  MRR {q['mrr']:.2f}")
             if rel := runs[-1].get("relevance"):
-                for name, st in rel["sets"].items():
-                    print(f"  {name}: answer returned {st['engine']['answer_returned']:.0%}, "
-                          f"unanswerable empty {st['engine']['unanswerable_empty']:.0%} at floor {rel['floor']}")
+                for group in ("calibration", "held_out"):
+                    for name, st in rel[group].items():
+                        e = st["engine"]
+                        print(f"  {group} {name}: F1 {e['f1']:.2f}, answer recall {e['answer_recall']:.0%}, "
+                              f"unanswerable empty {e['unanswerable_empty']:.0%} at floor {rel['floor']}")
     report = {
         "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "everstate": __version__,

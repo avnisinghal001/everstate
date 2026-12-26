@@ -158,8 +158,8 @@ def test_import_api_reports_invalid_items_instead_of_rejecting_the_file(tmp_path
     ada = login(app, "ada@acme.com")
     r = ada.post("/api/v2/import", json={"memories": [{"key": "a", "content": "Valid."}, {"key": "b"}]})
     assert r.status_code == 200, r.text
-    assert r.json() == {"active": 1, "proposed": 0, "unchanged": 0, "stopped": None,
-                        "errors": [{"index": 1, "error": "content is required (at most 4000 characters)"}]}
+    assert r.json() == {"active": 1, "proposed": 0, "unchanged": 0, "replaced_in_file": 0, "stopped": None,
+                        "errors": [{"index": 1, "error": "content must be a non-empty string (at most 4000 characters)"}]}
 
 
 # ---------------------------------------------------------------- durability reporting

@@ -10,7 +10,7 @@ takes a user id: an agent can only ever reach the memory of the person it acts f
 `save_memory` stores a *proposal*: agents can be steered by untrusted content (OWASP ASI06),
 so nothing an agent writes becomes recallable until the person approves it.
 
-Requires `pip install everstate[adk]`.
+Requires the `adk` extra (`uv sync --extra adk`; `make install` installs every extra).
 """
 
 from __future__ import annotations

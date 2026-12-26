@@ -14,23 +14,23 @@ Plan: `docs/audit/MIGRATION_PLAN.md` (revision 2).
 | 6. Independent review fixes | done | `aafa861` (details under "Review fixes") |
 | 7. Codebase cleanup and maintainability | done | `391dfaf` … `500c854`; see `CLEANUP_REPORT.md` |
 | 7a. Phase 7 review fixes | done | `da6e56a` … `c66b813`; see "Phase 7 review fixes" |
-| 7b. Manual-testing fixes (Redis + Ollama EmbeddingGemma) | done, **uncommitted** (left for the maintainer to commit) | see "Manual-testing fixes" |
+| 7b. Manual-testing fixes (Redis + Ollama EmbeddingGemma) | done | `6696b3f`; see "Manual-testing fixes" |
+| 7c. Release-readiness pass | done, **uncommitted** (left for the maintainer to commit) | see "Release-readiness pass" |
 
 (Commit ids are those on `origin/unify/single-engine`; an earlier version of this table listed ids
 from a local history that was rebuilt before pushing.)
 
-Final verification, 25 Dec 2026:
+Latest verification, 26 Dec 2026 (details under "Release-readiness pass"):
 
 | Check | Result |
 |---|---|
-| `pytest` in-process + Redis 8.2 + Cloud Spanner emulator | **152 passed, 4 skipped** (Ollama ×2 because the container was stopped after the run; live Qdrant; live Pinecone) |
-| `pytest` in-process only (no external services) | 111 passed, 45 skipped |
-| `pytest` with a core-only install (no Google SDK, ADK or MCP) | 101 passed, 49 skipped |
-| Semantic paraphrase tests against EmbeddingGemma (Ollama in Docker) | 2 passed (in an earlier run the same day) |
-| Dashboard `tsc` + `vite build`; landing build | pass |
-| Headless Chrome walkthrough of every dashboard page | renders; the only console error is the expected 401 on the login page |
-| Docker image | builds; serves `/api/health` and the dashboard; exits with code 2 on Cloud Run with the local profile |
-| `terraform fmt -check`, `terraform validate` (1.9, providers initialised) | pass |
+| `pytest` in-process + Redis 8.2 + Cloud Spanner emulator + Ollama EmbeddingGemma | **325 passed, 6 skipped** (in-process variants of cross-instance tests ×4; live Qdrant; live Pinecone) |
+| `pytest` in-process only (no external services) | 203 passed, 124 skipped |
+| `pytest` with a core-only install (no Google SDK, ADK or MCP) | 193 passed, 128 skipped |
+| Fresh copy: `make install && make build && make test`, then serve | pass |
+| Dashboard `tsc` + `vite build`; landing `tsc` + build | pass |
+| Headless Chrome: every dashboard page and the import, System and recall journeys; landing at desktop and 390 px | pass; the only console error is the expected 401 before sign-in |
+| Docker image, `terraform validate` | not re-run in this pass (last verified 25 Dec 2026) |
 
 ## Log
 
@@ -150,7 +150,7 @@ Bugs found while exercising the real app:
 | Vertex AI embeddings and Gemini | Tested against fake SDK objects only | Set `EVERSTATE_PROFILE=gcp` and `EVERSTATE_LLM_MODEL`; run consolidation on a real session |
 | Firebase Google sign-in | Token and cookie verification is unit-tested with generated keys; no real Firebase project was used | Configure `FIREBASE_*` and sign in |
 | Cloud Run with several instances | Statelessness is argued from the design (no in-process state on the `gcp` profile) and the 4-replica Redis concurrency check, not observed on Cloud Run | Deploy with `max_instances>1` and run the concurrency benchmark against it |
-| Semantic recall on the unified engine | Not re-measured (Ollama in Docker was too slow) | `make simulator-native && make bench-full` |
+| Semantic recall with Vertex AI or OpenAI-compatible embeddings | EmbeddingGemma was measured on the unified engine (26 Dec 2026, in-process and Redis); the other embedders were not, and their relevance floor is uncalibrated | `python -m benchmarks.run --suites quality,relevance --embedders vertex --backends local` with credentials |
 | Qdrant, Pinecone | Fakes only | Set `EVERSTATE_TEST_QDRANT_URL` / Pinecone credentials |
 | Legacy data | Not migrated, by decision (zero users; the legacy embeddings were unusable). The tables remain in Spanner/BigQuery | Drop them deliberately when no longer needed |
 
@@ -330,6 +330,147 @@ In the dashboard, with the reported configuration (redis + Ollama + offline LLM)
 - **Same import retried:** "30 already present", and the store still holds 30 memories.
 - **Recall:** computed, then a cache hit whose trace lists only `cache_lookup` and `cache_validate`.
 
+## Release-readiness pass (26 Dec 2026)
+
+### 1. Correctness: independently reproduced issues
+
+A regression test came first for each issue (`tests/everstate/test_release_review.py`: on `6696b3f`, 32 failed and 11 passed,
+the passing ones being guards such as rejecting kind lists; with the fixes, 43 passed and 3 skipped, the in-process
+variants of cross-instance cases).
+
+| Issue | Root cause | Fix |
+|---|---|---|
+| Concurrent imports create duplicate proposals | "Already pending?" was a read before the write, so concurrent requests all saw nothing and all wrote | Imported proposals get an id derived from `(tenant, scope, kind, key, content)`. `plan_versioned_write` gains a create-once rule: a new write whose id is stored is a no-op returning the stored row. Every store already reads that row inside its transaction, so this is atomic on every backend and across instances. A reviewed proposal is not re-queued |
+| Concurrent transcript imports duplicate messages | Skipping turns stored by an earlier attempt was also read-then-append | A short lease on `(session, import id)` via the atomic `Directory.update`. A concurrent import gets 409 and can be retried. Deleting a session still allows importing it again |
+| Retrying a file with several values for one key adds versions | Items were written in file order, so a retry re-wrote the first value (a new version) and then the last (another) | The last value per `(scope, key)` wins within a request (`replaced_in_file`), and the dashboard applies the same rule across its 25-item requests |
+| Objects, arrays, booleans accepted as key or content | `str()` coerced every field | `ImportItem.parse` requires strings for key, content, scope, scope id and kind, and a real number (not a boolean, string or NaN) for confidence |
+| Cached recalls bypass a raised similarity floor | The recall-cache key covered the query's own floor, not the configured one | The key fingerprints the effective floor, scoring weights and candidate pool, so a changed floor, or another instance configured differently on the same cache, misses |
+
+Verified on in-process, Redis (including two engine instances) and the Spanner emulator (two instances), and over
+HTTP against a running service:
+- 4 parallel imports of one proposal queue it once;
+- a file with two values for a key stores only the last;
+- of 3 parallel transcript imports, 1 succeeded and 2 got 409, and the retry left exactly 3 turns.
+
+### 2. Retrieval quality: a relevance study, and why the floor stays at 0.32
+
+The question: the 0.32 EmbeddingGemma floor rejects unrelated questions but loses indirect matches (a dinner question
+against a vegetarian preference at cosine 0.20). The datasets are new:
+- **Calibration:** the 40 paraphrase targets among 200 distractors, plus 6 multi-memory questions, against 40
+  unanswerable ones; and the 8-memory profile with 8 direct and 7 indirect questions, against 16 unanswerable ones.
+- **Held-out:** another person and workplace, with 24 memories, 8 direct, 12 indirect and 6 multi-memory questions,
+  and 22 unanswerable ones, alone and among the distractors. It was written separately and never used to choose.
+
+Every answer above is now part of `python -m benchmarks.run --suites relevance`.
+
+Methods compared, on cached EmbeddingGemma vectors, under the current prompts, the memory key as the embedding title,
+and a question-answering query prompt:
+- a global floor;
+- a separate floor for the best match;
+- a cut relative to the best match (also a guardrail-safe variant applied after arbitration);
+- kind-specific floors.
+
+The selection objective, declared before the results, was context F1 on calibration only, where a missed and an
+irrelevant memory count the same.
+
+Findings:
+- **The F1-optimal rules return about one memory per question.** A cut 0.02 below the best match raised F1
+  0.42 → 0.63 on calibration and 0.51 → 0.59 on held-out, but lost multi-memory answers. The guardrail-safe variant
+  lost a direct answer on held-out (recall 0.56 → 0.47). Both make the reported problem worse.
+- **Restricting to rules that lose nothing on either calibration set** picks kind-specific floors (0.35 for facts,
+  0.33 for others). On held-out they cut irrelevant context (0.67 → 0.44 per question) but lose an indirect answer
+  (indirect recall 0.50 → 0.42). The held-out numbers of these top candidates were printed while comparing them,
+  so the held-out set is no longer a clean selection signal for them. That is a reason not to pick among them by
+  their held-out scores.
+- **Indirect answers cannot be separated by similarity.** They score about 0.2, and 72–81% of unanswerable
+  questions have a best match at or above the reported example's 0.202. In both corpora the chicken question's best
+  match is an unrelated memory (0.204, 0.202), ahead of the diet memory.
+- **Prompt variants did not help:** neither the key as title nor the question-answering prompt beat the current
+  prompts on calibration.
+- **The floor is still optimal:** the Youden-optimal floor on the larger calibration set is 0.34, against 0.32
+  (J 0.568 vs 0.565, a tie).
+
+**Decision: no change to retrieval behaviour.** The simplest evidence-backed option is to keep the calibrated floor:
+everything else either loses valid matches out of sample or is indistinguishable from it. The real fix for indirect
+questions is a reasoning step (an LLM or cross-encoder reranker over borderline matches). That is a new capability,
+so it is on the roadmap rather than in this pass.
+
+Measured through the engine (`benchmarks/results/2026-12-26T154330Z.json`, identical in-process and on Redis):
+
+| Set | Floor | F1 | Relevant memories found (direct / indirect / multi) | Unrelated per answerable | Unanswerable empty |
+|---|---|---:|---:|---:|---:|
+| held-out, 24 memories | 0.1 | 0.16 | 94% (100 / 100 / 83) | 6.85 | 4% |
+| | **0.32** | **0.63** | 56% (100 / 50 / 33) | **0.15** | **86%** |
+| held-out among 200 distractors | 0.1 | 0.12 | 75% | n/a | 4% |
+| | **0.32** | **0.42** | 56% | 1.19 | **82%** |
+| calibration: targets among distractors | 0.32 | 0.39 | 77% (indirect 78, multi 75) | 2.11 | 80% |
+| calibration: profile | 0.32 | 0.62 | 67% (direct 100, indirect 29) | 0.13 | 81% |
+
+The floor rules are post-filters, so they add no latency. A new question costs the query embedding, p50 1.9–2.1 s
+with BF16 EmbeddingGemma on CPU under load; retrieval is 4 ms on Redis, and a cached recall 1.5 ms.
+
+### 3. Landing site
+
+The live site (everstate.vercel.app) had a hero integration diagram, Get started, Frameworks and Roadmap sections
+and "Clone & run" calls to action. None of these was in the repository, in any branch, the local `everstate-main`
+copy or the zip archives.
+
+They were recovered from the deployed bundle: Babel turned the compiled `jsx()` calls back into JSX, and the CSS
+rules were extracted. They were merged into `landing/src/App.tsx` and `landing.css`, keeping the newer local art and
+copy and the live design and animations.
+
+Every claim was corrected against the code:
+- `pip install everstate` (not on PyPI) → `git clone`;
+- the placeholder GitHub link → the real repository;
+- "1.3 ms recall", "0.70 Recall@1 (pre-unification)", "15+ adapters behind 7 interfaces" and "8 ports, each with
+  a contract kit" → measured or counted figures (contract tests cover the 5 storage ports);
+- the BigQuery and Firestore chips → the current adapters;
+- the "6 agent tools" MCP config with `src.mcp_server` and `EVERSTATE_OFFLINE` → `python -m everstate.mcp` with
+  `EVERSTATE_URL` and `EVERSTATE_API_KEY` (5 tools);
+- the Cloud Run card's "agent services" → one service;
+- `cp .env.example .env` (never loaded) → removed;
+- Node 20+ → 20.19+;
+- the completed or removed roadmap items (legacy routes, DreamLab, a web-research port that already exists) →
+  the open items from this file;
+- the hero animation's "email / doc / calendar" fragments → what Everstate ingests.
+
+The framework examples now use the governed integrations: `MemoryService`, and `everstate.integrations.adk`, whose
+agent writes are proposals. Each was run against this code:
+
+| Example | Result |
+|---|---|
+| Plain Python | Run offline; it printed the governed guardrail |
+| Google ADK | `build_agent` built an `LlmAgent` with `recall_memory` and `save_memory` |
+| LangGraph | `langchain.agents.create_agent` (LangChain 1.7.1, LangGraph 1.3.6; `create_react_agent` is deprecated) was run end to end with a scripted model that called `recall_memory`; `save_memory` returned a proposal |
+| MCP | The exact client config, launched over stdio with the `mcp` client: tools `recall, remember, observe, end_session, list_proposals`; `remember` returned `requires_review: true` |
+| REST | The curl commands against a running service |
+
+### 4. Repository consistency
+
+- **README:** a clone step and Node 20.19+; the import and export routes; the benchmarks and status sections
+  rewritten from the 26 Dec run (semantic recall is no longer "not re-measured").
+- **Architecture:** the create-once write rule, idempotent concurrent imports, cache-key fingerprinting, and the
+  relevance study.
+- **Code:** install hints no longer say `pip install everstate[...]`; "Dream cycle" and Firestore mentions were
+  removed from code comments.
+- **Landing art:** InfraScene now says 8 ports.
+- **Benchmarks:** the console summary keys fixed; throughput below 10/s is printed with one decimal (it showed 0).
+- **Dependencies:** every declared Python and npm dependency is imported (the npm "unused" ones are TypeScript and
+  its type packages).
+
+### 5. Verification
+
+| Check | Result |
+|---|---|
+| Full suite: in-process + Redis 8.2 + Spanner emulator + Ollama semantic | **325 passed, 6 skipped** (in-process variants of cross-instance tests ×4, Qdrant, Pinecone) |
+| Redis-backed tests / Spanner emulator | 118 passed / 9 passed |
+| In-process only / core-only install | 203 passed, 124 skipped / 193 passed, 128 skipped |
+| Independent review files | byte-identical to the supplied copies, passing |
+| Fresh copy of the working tree: `make install`, `make build`, `make test`, serve | pass; 205 passed, 126 skipped; `/api/health` ok, `/` redirects to `/login` |
+| Dashboard and landing type-check and production builds | pass |
+| Dashboard journeys (redis + Ollama + offline LLM, headless Chrome): every page; 32-item import with progress and partial result; System page; recall computed then cached | pass; only the expected 401 before sign-in |
+| Landing in headless Chrome, desktop and 390 px | no console errors, no horizontal overflow |
+
 ## Known limitations and remaining work
 
 - **Contended writes on Redis.** `WATCH` retries reach about 30–60 writes/s for 40 concurrent writers of one
@@ -365,9 +506,11 @@ In the dashboard, with the reported configuration (redis + Ollama + offline LLM)
   existing memories until they are re-embedded.
 - **Embedding on CPU in Docker is slow** (0.7–1.9 s per query, BF16). Interactive recall pays this once per new query;
   the import pays it once per memory, about 1 s each.
-- **Import duplicate checks are not atomic.** Two concurrent imports of the same file can both write a proposal.
-  The same holds for two concurrent imports of the same transcript and their turns. ACTIVE writes are still
-  deduplicated atomically.
+- **Imports are create-once per proposal.** A proposal that was reviewed is never re-queued by importing the same
+  content again; to re-propose it, change its wording. A concurrent import of the same transcript gets 409 and must
+  be retried (the dashboard says so).
+- **The landing page is rebuilt from the deployed bundle.** Its Get started, Frameworks and Roadmap sections and the
+  hero diagram were never committed; they were recovered from everstate.vercel.app's JavaScript and CSS.
 - **Redis persistence is reported, not enforced.** `durable` is `null` where `CONFIG` is blocked (Memorystore).
 - **The dashboard has no automated UI tests.** It was verified by type-check, build and a scripted headless walkthrough.
 - **Local developer login sessions** live in process memory and are lost on restart (development only).

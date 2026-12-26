@@ -181,3 +181,30 @@ async def test_spanner_imports_are_retry_safe(es):
     assert await ada.import_transcript(session="imp", content=text) == (2, "text")
     assert await ada.import_transcript(session="imp", content=text) == (2, "text")
     assert len(await ada.session_events("imp")) == 2
+
+
+async def test_spanner_concurrent_imports_across_instances(database_id):
+    """Two engine instances on one Spanner database import the same proposal and the same
+    transcript concurrently: the proposal is queued once and every turn is stored once."""
+    import asyncio
+
+    from everstate.domain import Conflict
+
+    org = f"acme{uuid.uuid4().hex[:6]}.com"
+    cfg = ServiceConfig(org_domains=frozenset({org}))
+    engines = [Everstate.from_settings(_settings(database_id)) for _ in range(2)]
+    try:
+        svcs = [MemoryService(e, principal_for(f"ada@{org}", org_domains=[org]), cfg) for e in engines]
+        file = [{"scope": "org", "key": "tone", "content": "Use a formal tone."}]
+        results = await asyncio.gather(*(svcs[i % 2].import_memories(file) for i in range(4)))
+        assert sum(r["proposed"] for r in results) == 1 and sum(r["unchanged"] for r in results) == 3
+        assert len(await svcs[0].proposals()) == 1
+        text = "user: My name is Ada.\nassistant: Hi Ada.\nuser: I prefer tea."
+        out = await asyncio.gather(*(svcs[i % 2].import_transcript(session="imp", content=text) for i in range(4)),
+                                   return_exceptions=True)
+        assert all(r == (3, "text") or isinstance(r, Conflict) for r in out), out
+        await svcs[1].import_transcript(session="imp", content=text)
+        assert len(await svcs[0].session_events("imp")) == 3
+    finally:
+        for e in engines:
+            await e.aclose()

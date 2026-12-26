@@ -14,7 +14,7 @@ Lifecycle of knowledge
 ----------------------
 observe()       append raw activity (chat turns, tool calls) to the event log
 remember()      write a memory directly; atomic supersession of older versions
-consolidate()   Dream cycle: a user's events -> grounded, gated PROPOSED memories (quarantine)
+consolidate()   a user's events -> grounded, gated PROPOSED memories (quarantine)
 promote()       accept proposals -> ACTIVE, superseding older versions (atomic, once only)
 reject()        close proposals without making them recallable
 recall()        ranked, scope-arbitrated retrieval with an explanation trace
@@ -263,9 +263,16 @@ class Everstate:
                    for m in memories)
 
     async def _recall_cache_key(self, q: RecallQuery) -> str:
+        """Everything that shapes a result is in the key: the query, the embedding model and the
+        recall settings in force (effective relevance floor, weights, candidate pool). A changed
+        floor, or another instance configured differently on the same cache, therefore never
+        serves an entry computed under other rules."""
         gen = await self.rt.generation(q.tenant_id)
+        cfg = self.rt.settings.recall
+        rules = [self.rt.min_similarity, cfg.w_similarity, cfg.w_recency, cfg.w_confidence, cfg.w_utility,
+                 cfg.half_life_days, cfg.candidate_multiplier]
         sig = json.dumps([q.text, sorted(s.key for s in q.scopes), q.k, [k.value for k in q.kinds or []],
-                          q.min_similarity, self.rt.embedder.model_id], separators=(",", ":"))
+                          q.min_similarity, self.rt.embedder.model_id, rules], separators=(",", ":"))
         return f"recall:{q.tenant_id}:{gen}:{hashlib.sha256(sig.encode()).hexdigest()}"
 
     @staticmethod

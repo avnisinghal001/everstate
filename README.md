@@ -58,10 +58,12 @@ one pure function (`policy.authorize`) whether the action is allowed on that sco
 
 ## Quick start
 
-**Requirements:** Python 3.11+, [`uv`](https://docs.astral.sh/uv/), Node 20+.
+**Requirements:** Python 3.11+, [`uv`](https://docs.astral.sh/uv/), Node 20.19+.
 Docker is optional; you need it only for Redis 8, the Spanner emulator and Ollama.
+Everstate ships as this repository, not as a package on PyPI.
 
 ```bash
+git clone https://github.com/avnisinghal001/everstate.git && cd everstate
 make install                      # Python (all extras) + dashboard + landing
 make build && make api            # dashboard + API on http://localhost:8080 (local profile)
 ```
@@ -102,14 +104,15 @@ a Google OIDC token, IAP, or a personal API key (`Authorization: Bearer es_…`)
 | `POST` | `/api/v2/memories` | write (personal → active; shared scopes → proposal) |
 | `GET` | `/api/v2/memories`, `/memories/{id}/history` | list by scope/status; version history |
 | `POST` | `/api/v2/recall` | ranked, scope-arbitrated recall with trace |
-| `POST` | `/api/v2/observe`, `/sessions/{id}/import` | record turns; import a transcript |
+| `POST` | `/api/v2/observe`, `/sessions/{id}/import` | record turns; import a transcript (safe to retry) |
+| `GET` / `POST` | `/api/v2/export`, `/api/v2/import` | export memories; import them (idempotent, per-item errors) |
 | `POST` | `/api/v2/sessions/{id}/end`, `/consolidate` | consolidate one or several sessions |
 | `GET` / `POST` | `/api/v2/proposals`, `/proposals/promote`, `/proposals/reject` | review queue |
 | `POST` | `/api/v2/chat` | memory-augmented chat turn (reads memory, never writes it) |
 | `POST` | `/api/v2/feedback`, `/memories/delete` | usefulness; cascading delete with a receipt |
 | `GET` / `DELETE` | `/api/v2/sessions`, `/sessions/{id}` | sessions; delete a session's turns |
 | `*` | `/api/v2/teams`, `/agents`, `/api-keys` | directory and access |
-| `GET` | `/api/v2/me`, `/health`, `/describe`, `/export` | identity, adapters, pipelines, export |
+| `GET` | `/api/v2/me`, `/health`, `/describe` | identity, adapters and health, pipelines and recall settings |
 
 ### From a coding agent (MCP)
 
@@ -162,17 +165,26 @@ Tenancy:
 ## Benchmarks
 
 `python -m benchmarks.run` (or `make bench`, `make bench-full`) writes JSON and
-[`benchmarks/results/latest.md`](benchmarks/results/latest.md). The workload is 40 hand-written
-questions, each reworded to share almost no words with the memory that answers it, hidden among
-960 look-alike distractors.
+[`benchmarks/results/latest.md`](benchmarks/results/latest.md). The suites are:
+- **Quality:** 40 hand-written questions, each reworded to share almost no words with the memory that answers it,
+  hidden among 200 look-alike distractors.
+- **Relevance:** calibration questions (direct, indirect and multi-memory, plus 56 that memory cannot answer)
+  choose the floor. A held-out set (another person and workplace, written separately) only evaluates it.
 
-Latest run: 25 Dec 2026, MacBook (Apple silicon) shared with unrelated workloads, Redis 8.2 in Docker,
-hashing embedder. Treat the latencies as indicative.
+Latest run: 26 Dec 2026, MacBook (Apple silicon) shared with unrelated workloads, Redis 8.2 and Ollama in Docker.
+Results were identical in-process and on Redis. Treat the latencies as indicative.
 
-| Backend | Recall@1 [95% CI] | Retrieve p50 / p95 | Retrieve p50 at 10k | Remember/s |
-|---|---:|---:|---:|---:|
-| Redis 8 · Query Engine (HNSW) | 0.15 [0.07, 0.29] | 6.8 / 11.0 ms | 10.4 ms | 313 |
-| In-process exact scan | 0.15 [0.07, 0.29] | 72.7 / 122.2 ms | 563 ms | 3,801 |
+| Embedder | Recall@1 [95% CI] | Recall@5 | Query embedding p50 | Retrieve p50 (Redis) | Repeated question (Redis) |
+|---|---:|---:|---:|---:|---:|
+| EmbeddingGemma (BF16, CPU in Docker) | 0.68 [0.52, 0.80] | 0.78 | 1.9–2.1 s | 4.0 ms | 1.5 ms |
+| Hashing (lexical baseline, no model) | 0.15 [0.07, 0.29] | 0.15 | 0.05 ms | 2.1 ms | 0.8 ms |
+
+| Relevance, EmbeddingGemma, held-out set | Floor 0.1 (old default) | Floor 0.32 (calibrated) |
+|---|---:|---:|
+| F1 (missed and irrelevant memories weigh the same) | 0.16 | **0.63** |
+| Relevant memories found: all / direct / indirect / multi-memory | 94% / 100% / 100% / 83% | 56% / 100% / 50% / 33% |
+| Unrelated memories returned with each answerable question | 6.85 | **0.15** |
+| Unrelated questions that return nothing | 4% | **86%** (82% among 200 look-alikes) |
 
 | Correctness check | Result |
 |---|---|
@@ -181,14 +193,14 @@ hashing embedder. Treat the latencies as indicative.
 | Grounding gate on a **scripted** list of 8 candidates (not a live model) | 0 / 3 fabricated accepted, 4 / 4 grounded kept |
 
 How to read these honestly:
-- **The hashing embedder is a lexical baseline, not a semantic model.** Recall@1 of 0.15 on reworded
-  questions is expected. A November 2026 run with EmbeddingGemma measured 0.70 (95% CI [0.55, 0.82])
-  on the pre-unification engine, and **it has not been re-measured**: in this session Ollama under
-  Docker Desktop took about 38 s per request. The two semantic paraphrase tests did pass against it.
-- **Retrieve excludes embedding the question.** The end-to-end column in `latest.md` adds it.
-  With a hosted model, the embedding call usually dominates.
-- **Writes are slower than before by design.** Each write is an atomic read-plan-write transaction,
-  which replaces the old non-atomic batched pipeline. Independent keys in a batch run concurrently.
+- **Embedding the question is the cost of a new query.** EmbeddingGemma's default BF16 build runs slowly on
+  Ollama's CPU backend in Docker. Its Q8 QAT build measured 0.2–0.3 s with the same quality, but switching models
+  needs a re-embedding job that does not exist yet. A repeated question is served from the cache.
+- **Indirect questions are the gap.** A dinner question against a vegetarian preference scores about 0.2, where
+  most unrelated questions also find a match. No similarity rule tried recovers them without flooding unrelated
+  context (`docs/PROGRESS.md`, "Release-readiness pass"); a reasoning reranker is on the roadmap.
+- **Scaling** (hashing embedder, 25 Dec 2026): Redis retrieval p50 is 5.4 ms at 1k memories and 10.4 ms at 10k;
+  an in-process exact scan is 91 ms and 563 ms.
 - **This is a synthetic workload.** Public long-memory benchmarks are on the roadmap.
 
 ## Deploy
@@ -235,6 +247,8 @@ tests/             engine laws, contracts, policy matrix, service, API, auth, in
 - the full test suite passes in-process, against Redis 8.2 and against the Cloud Spanner emulator,
   and with a core install that has no Google SDKs;
 - the dashboard flows were driven end to end in a headless browser;
+- semantic recall with EmbeddingGemma on the unified engine, in-process and on Redis (Benchmarks above);
+- the landing page's Python, ADK, LangGraph, MCP and REST examples, each run against this code;
 - the Docker image builds, serves, and refuses ephemeral adapters on Cloud Run;
 - `terraform validate` passes.
 
@@ -243,13 +257,13 @@ tests/             engine laws, contracts, policy matrix, service, API, auth, in
   Gemini calls, Firebase sign-in, and Cloud Run with multiple instances.
 - The configured Gemini model ids. Set `EVERSTATE_LLM_MODEL` to an id that exists in your project.
 - Qdrant and Pinecone against live services.
-- Semantic recall quality on the unified engine.
+- Recall quality with Vertex AI or OpenAI-compatible embeddings (their relevance floor is uncalibrated).
 
 **Next:**
 1. Run the `gcp` profile against a real project.
-2. Re-measure semantic recall with EmbeddingGemma and Vertex embeddings.
-3. Run public long-memory benchmarks.
-4. Add a background job runner for consolidation if p95 end-session latency requires it.
+2. A re-embedding job for model changes, and relevance calibration for every embedder.
+3. A reasoning step for questions whose answer needs inference.
+4. Public long-memory benchmarks, and background consolidation if p95 end-session latency requires it.
 
 ## Contributing
 

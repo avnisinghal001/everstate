@@ -27,7 +27,7 @@ class VersionedWrite:
 
     written: Memory | None                 # the row persisted for the incoming memory (None: duplicate)
     superseded: tuple[Memory, ...] = ()    # previously ACTIVE rows now SUPERSEDED
-    duplicate: Memory | None = None        # existing ACTIVE row with identical content (no-op)
+    duplicate: Memory | None = None        # existing row the write was a no-op for (see the rules)
 
     @property
     def result(self) -> Memory:
@@ -52,6 +52,10 @@ def plan_versioned_write(
 
     Rules
       * a precondition that does not hold raises Conflict (lost race, double promotion)
+      * a new write (no `expect`) whose id is already stored is a no-op that returns the stored
+        row, whatever its status: callers that derive ids from content (imports) get
+        create-once semantics across concurrent writers and instances. The same id with different
+        content raises Conflict
       * non-ACTIVE writes (proposals, rejections) never supersede anything
       * an ACTIVE write identical to an existing ACTIVE row is a no-op (dedupe); a promoted
         proposal that duplicates one is closed as REJECTED so the review queue drains
@@ -60,6 +64,11 @@ def plan_versioned_write(
     if expect is not None and (current is None or current.status is not expect):
         found = "missing" if current is None else current.status.value
         raise Conflict(f"memory {incoming.id} is {found}, expected {expect.value}")
+
+    if expect is None and current is not None:
+        if current.digest != incoming.digest:
+            raise Conflict(f"memory {incoming.id} already exists with different content")
+        return VersionedWrite(written=None, duplicate=current), []
 
     if incoming.status is not MemoryStatus.ACTIVE:
         return VersionedWrite(written=incoming), [incoming]

@@ -151,8 +151,8 @@ class IndexEntry:
 class VectorIndex(Protocol):
     """Approximate or exact nearest-neighbour search over memory embeddings.
 
-    `colocated` is True when vectors live inside the MemoryStore rows (e.g. Spanner,
-    Firestore), in which case `upsert`/`delete` are no-ops.
+    `colocated` is True when vectors live inside the MemoryStore rows (Spanner), in which
+    case `upsert`/`delete` are no-ops.
     """
 
     dimensions: int

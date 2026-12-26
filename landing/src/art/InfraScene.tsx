@@ -46,7 +46,7 @@ export function InfraScene() {
       ))}
       <Bx o={CORE} w={70} d={60} h={96} tone="ink" />
       <text x={CORE[0] + 6} y={CORE[1] + 170} textAnchor="middle" className="n">Everstate engine</text>
-      <text x={CORE[0] + 6} y={CORE[1] + 186} textAnchor="middle" className="r">7 ports · pipelines · laws</text>
+      <text x={CORE[0] + 6} y={CORE[1] + 186} textAnchor="middle" className="r">8 ports · pipelines · laws</text>
       <text x="40" y="455" className="r">GOOGLE CLOUD (profile = gcp)</text>
       <text x="1080" y="455" textAnchor="end" className="r">BRING YOUR OWN (profile = redis · local)</text>
     </svg>

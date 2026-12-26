@@ -182,3 +182,93 @@ CONSOLIDATION_CANDIDATES = [
     {"key": "manager", "kind": "fact", "content": "Maya reports to the CTO.", "confidence": 0.7, "evidence": "I report to the CTO", "grounded": False},
     {"key": "lowconf", "kind": "preference", "content": "Maya may like Rust.", "confidence": 0.3, "evidence": "My favorite language is Python", "grounded": True},
 ]
+
+
+# ----------------------------------------------------------------------------- relevance study
+# Extra calibration questions on the TARGETS / PROFILE memories: indirect questions (the answer
+# needs an inference) and questions with several relevant memories. (question, relevant keys)
+CALIBRATION_MULTI: list[tuple[str, frozenset[str]]] = [
+    ("Plan a team lunch Ada will enjoy.", frozenset({"diet", "allergy"})),
+    ("How and when should I give Ada feedback on her design?", frozenset({"feedback_style", "meeting_time"})),
+    ("I need to get a fix to production on Friday night, what rules apply?", frozenset({"deploy_freeze", "code_review"})),
+    ("How do I safely change the orders database schema?", frozenset({"db_migrations", "stack_db"})),
+    ("Something broke after the release, what now?", frozenset({"incident", "rollback"})),
+    ("What should I check before adding a new library to our service?", frozenset({"dependencies", "code_review"})),
+]
+PROFILE_INDIRECT: list[tuple[str, frozenset[str]]] = [
+    ("Can I eat the Thai satay at the team lunch?", frozenset({"allergy"})),
+    ("Do I need a heavy winter coat where I live?", frozenset({"home_city"})),
+    ("Should I make a pot of coffee for me before the meeting?", frozenset({"drink"})),
+    ("Would I rather attend an infrastructure talk or a marketing talk?", frozenset({"job"})),
+    ("What should my next small scripting project be written in?", frozenset({"language"})),
+    ("Can my friend bring her dog when she visits my flat?", frozenset({"pet"})),
+    ("When can colleagues in New York expect me to be online?", frozenset({"timezone"})),
+]
+
+# Held-out evaluation set: a different person and workplace, written independently of the
+# calibration questions and never used to choose a method or a threshold.
+HELDOUT_MEMORIES: list[tuple[str, str, str]] = [   # (key, kind, content)
+    ("diet", "preference", "The user is vegan and does not eat dairy, eggs or meat."),
+    ("caffeine", "preference", "The user stopped drinking coffee and only drinks decaf tea."),
+    ("mobility", "fact", "The user uses a wheelchair, so venues need step-free access."),
+    ("children", "fact", "The user has two young children and leaves work at 5 pm to pick them up."),
+    ("location", "fact", "The user lives in Toronto and works remotely."),
+    ("timezone", "fact", "The user works on Eastern Time."),
+    ("systems_language", "preference", "The user prefers Rust for systems work and dislikes C++."),
+    ("editor", "preference", "The user writes code in VS Code with Vim keybindings."),
+    ("review_style", "preference", "The user wants code review comments to include a suggested fix."),
+    ("focus_day", "preference", "The user does not take meetings on Wednesdays, which are reserved for focus time."),
+    ("travel", "preference", "The user is afraid of flying and travels by train when possible."),
+    ("allergy", "fact", "The user is allergic to cats."),
+    ("hobby", "fact", "The user climbs at a bouldering gym twice a week."),
+    ("music", "preference", "The user listens to jazz while working."),
+    ("data_residency", "guardrail", "Never move customer data outside the EU region."),
+    ("schema_changes", "guardrail", "Database schema changes require approval from the data team."),
+    ("sev1", "procedure", "To escalate a Sev1 incident, page the incident commander in PagerDuty and open a Zoom bridge."),
+    ("mobile_release", "procedure", "Mobile releases ship through TestFlight for two days before the App Store."),
+    ("team", "fact", "The user leads the billing platform team of six engineers."),
+    ("manager", "fact", "The user reports to Grace, the VP of Engineering."),
+    ("async_updates", "preference", "The user prefers async updates in Slack over phone calls."),
+    ("design_docs", "preference", "The user wants design docs to start with a one-paragraph summary."),
+    ("birthday", "fact", "The user's birthday is on 2 November."),
+    ("dog", "fact", "The user has a golden retriever named Miso."),
+]
+HELDOUT_QUESTIONS: list[tuple[str, str, frozenset[str]]] = [   # (type, question, relevant keys)
+    ("direct", "What diet do I follow?", frozenset({"diet"})),
+    ("direct", "Which editor do I use for coding?", frozenset({"editor"})),
+    ("direct", "What time zone am I in?", frozenset({"timezone"})),
+    ("direct", "Who is my manager?", frozenset({"manager"})),
+    ("direct", "What kind of dog do I have?", frozenset({"dog"})),
+    ("direct", "Which team do I lead?", frozenset({"team"})),
+    ("direct", "What music do I like while working?", frozenset({"music"})),
+    ("direct", "When is my birthday?", frozenset({"birthday"})),
+    ("indirect", "Can I bring a cheese platter to my welcome party?", frozenset({"diet"})),
+    ("indirect", "Should I get me an espresso before the morning standup?", frozenset({"caffeine"})),
+    ("indirect", "Is the rooftop bar that only has stairs a good venue for my team offsite?", frozenset({"mobility"})),
+    ("indirect", "Can we schedule my planning session for 6 pm?", frozenset({"children"})),
+    ("indirect", "Should I book me a flight to the Montreal conference?", frozenset({"travel"})),
+    ("indirect", "I'm visiting with my cat, is that a problem for me?", frozenset({"allergy"})),
+    ("indirect", "Can we set up my architecture review on Wednesday afternoon?", frozenset({"focus_day"})),
+    ("indirect", "What language should my new low-level networking service use?", frozenset({"systems_language"})),
+    ("indirect", "How should I leave comments on my pull request?", frozenset({"review_style"})),
+    ("indirect", "Can I copy the European customer table to our US analytics cluster?", frozenset({"data_residency"})),
+    ("indirect", "Can I add a column to the payments database today without telling anyone?", frozenset({"schema_changes"})),
+    ("indirect", "The billing API is down for every customer, what do I do?", frozenset({"sev1"})),
+    ("multi", "Plan a team dinner I can attend comfortably.", frozenset({"diet", "mobility"})),
+    ("multi", "When and how should I send a non-urgent question?", frozenset({"async_updates", "timezone"})),
+    ("multi", "What should I keep in mind when arranging my trip to the Berlin office?", frozenset({"travel", "mobility"})),
+    ("multi", "How should a design doc be written and reviewed for me?", frozenset({"design_docs", "review_style"})),
+    ("multi", "Tell me about my family and pets.", frozenset({"children", "dog"})),
+    ("multi", "Can we ship a mobile release that includes a schema migration?", frozenset({"mobile_release", "schema_changes"})),
+]
+HELDOUT_NEGATIVES: list[tuple[str, str]] = [
+    ("near", "What is my blood type?"), ("near", "What car do I drive?"), ("near", "Which university did I go to?"),
+    ("near", "How tall am I?"), ("near", "What is my salary?"), ("near", "Do I own a house?"),
+    ("near", "What is my favourite movie?"), ("near", "Which phone do I have?"), ("near", "What is my shoe size?"),
+    ("near", "Do I speak French?"), ("near", "What is my home address?"), ("near", "What is the office Wi-Fi password?"),
+    ("near", "When is the company all-hands?"), ("near", "What is our parental leave policy?"),
+    ("near", "How many vacation days do I have left?"), ("near", "Who is the CEO of the company?"),
+    ("far", "What is the tallest mountain in Africa?"), ("far", "How do I make pancakes?"),
+    ("far", "Who wrote Pride and Prejudice?"), ("far", "What is 17 times 23?"),
+    ("far", "How does photosynthesis work?"), ("far", "What is a good name for a goldfish?"),
+]
