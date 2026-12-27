@@ -133,6 +133,82 @@ async def test_retrying_a_file_with_several_values_for_one_key_adds_no_versions(
     assert len(await ada.history(row.id)) == versions == 1
 
 
+@pytest.mark.asyncio
+async def test_an_invalid_later_entry_does_not_discard_an_earlier_valid_one(es):
+    ada = _svc(es)
+    file = [{"key": "editor", "content": "I use Zed.", "kind": "preference"},
+            {"key": "editor", "content": {"text": "I use Vim."}},
+            {"key": " editor ", "content": "I use Vim.", "kind": "nonsense"},
+            {"key": "editor", "content": "I use Vim.", "confidence": True}]
+    result = await ada.import_memories(file)
+    assert (result["active"], result["replaced_in_file"]) == (1, 0)
+    assert [e["index"] for e in result["errors"]] == [1, 2, 3]
+    assert [m.content for m in await ada.memories() if m.key == "editor"] == ["I use Zed."]
+
+
+def _dashboard_batches(items: list, size: int) -> list[dict]:
+    """The dashboard's own batching (web/src/lib/importBatches.ts), run in Node."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    module = Path(__file__).resolve().parents[2] / "web" / "src" / "lib" / "importBatches.ts"
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    script = (f"import {{ importBatches }} from {json.dumps(module.as_uri())};"
+              "let s = ''; process.stdin.on('data', (c) => s += c).on('end', () =>"
+              f" process.stdout.write(JSON.stringify(importBatches(JSON.parse(s), {size}))));")
+    run = subprocess.run(["node", "--input-type=module", "-e", script], input=json.dumps(items),
+                         capture_output=True, text=True, timeout=60, check=False)
+    if run.returncode and ("Unknown file extension" in run.stderr or "strip-types" in run.stderr):
+        pytest.skip("this Node cannot load TypeScript (needs 22.18+)")
+    assert run.returncode == 0, run.stderr
+    return json.loads(run.stdout)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_batches_give_the_same_result_as_one_request(es):
+    """The dashboard sends a file in 25-item requests. Repeated keys, invalid later entries and
+    team ids spelt differently must end up exactly as if the file were sent in one request,
+    on the first import and on a retry."""
+    file = [{"key": "editor", "content": "I use Zed.", "kind": "preference"},
+            {"scope": "team", "scope_id": "Eng", "key": "tone", "content": "Write briefly."},
+            *({"key": f"fact{i}", "content": f"Fact number {i}."} for i in range(30)),
+            {"key": "editor ", "content": "I use Vim.", "kind": "preference"},
+            {"key": "editor", "content": ["not", "text"]},
+            *({"key": f"fact{i}", "content": f"Fact number {i}, revised."} for i in range(25, 35)),
+            {"scope": "team", "scope_id": " eng", "key": "tone", "content": "Write very briefly."},
+            {"key": "tone", "content": "x", "kind": "nonsense", "scope": "team", "scope_id": "eng"},
+            "not an object"]
+    batches = _dashboard_batches(file, 25)
+    assert len(batches) > 1 and sorted(i for b in batches for i in b["indexes"]) == list(range(len(file)))
+
+    async def run(svc, batched):
+        await svc.create_team("eng")
+        totals = []
+        for _ in range(2):                                     # first import, then a retry
+            parts = [await svc.import_memories(b["items"]) for b in batches] if batched else [await svc.import_memories(file)]
+            totals.append({k: sum(p[k] for p in parts) for k in ("active", "proposed", "unchanged", "replaced_in_file")}
+                          | {"errors": sum(len(p["errors"]) for p in parts)})
+        rows = await svc.memories(statuses=None)
+        versions = sorted((m.scope.level.value, m.key, m.content, m.status.value) for m in rows)
+        return totals, versions
+
+    single = await run(_svc(es, "ada@acme.com"), batched=False)
+    beta = MemoryService(es, principal_for("ada@beta.com", org_domains=["beta.com"]),
+                         ServiceConfig(org_domains=frozenset({"beta.com"})))
+    batched = await run(beta, batched=True)
+    assert batched == single
+    (first, retry), versions = single
+    assert first == {"active": 36, "proposed": 1, "unchanged": 0, "replaced_in_file": 7, "errors": 3}
+    assert (retry["active"], retry["proposed"], retry["unchanged"]) == (0, 0, 37)
+    assert [v for v in versions if v[1] in {"editor", "tone", "fact25"}] == [
+        ("team", "tone", "Write very briefly.", "proposed"), ("user", "editor", "I use Vim.", "active"),
+        ("user", "fact25", "Fact number 25, revised.", "active")]
+    assert len(versions) == 37                                  # one per slot: no intermediate versions
+
+
 # ---------------------------------------------------------------- strict validation
 @pytest.mark.asyncio
 @pytest.mark.parametrize("item", [

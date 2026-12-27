@@ -26,7 +26,7 @@ Optional, for semantic retrieval and benchmarks: `make simulator-native` or `mak
    (`everstate.testing`). See [docs/ADAPTERS.md](docs/ADAPTERS.md).
 5. **Numbers need receipts.** Any performance or quality claim must come from
    `python -m benchmarks.run`, with model ids pinned in the results file.
-6. **Dashboard changes:** `cd web && npm run typecheck && npm run build`.
+6. **Dashboard changes:** `cd web && npm test && npm run typecheck && npm run build` (`npm test` needs Node 22.18+).
 
 ## Pull requests
 

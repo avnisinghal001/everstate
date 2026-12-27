@@ -134,8 +134,9 @@ still go through `index`, `invalidate` and `emit` before the error is raised to 
 - Each item is validated on its own and strictly: key, content, scope, scope id and kind must be strings,
   confidence a real number. An invalid or forbidden item is reported with its index in `errors`.
 - Several items for one `(scope, key)` slot: the last one wins and the earlier ones are counted in
-  `replaced_in_file`, so a file never writes intermediate versions. The dashboard applies the same rule across
-  its 25-item requests.
+  `replaced_in_file`, so a file never writes intermediate versions. Items are validated first, so an invalid later
+  item never displaces a valid earlier one. The dashboard sends items that could share a slot in the same
+  25-item request, so a batched import gives the same result as a single request.
 - Direct writes rely on the store's atomic dedupe: an identical ACTIVE memory makes the write a no-op (`unchanged`).
 - Proposals get an id derived from `(tenant, scope, kind, key, content)`, and the create-once rule above writes
   each id at most once. Concurrent imports, on one instance or many, therefore queue a proposal once, and a
@@ -275,7 +276,7 @@ These are measured or derived numbers, not promises. See `benchmarks/results/lat
   - The in-process cache is refused on Cloud Run, because per-instance caches cannot be invalidated across instances.
   - Local developer login sessions live in process memory, so they work only off Cloud Run, by design.
 - **Contended writes.** Redis `WATCH` retries degrade under heavy contention on one key: 40
-  concurrent writers of one key reached roughly 30–60 writes/s in the benchmark, with
+  concurrent writers of one key on 4 replicas reached about 100 writes/s in the latest benchmark, with
   correctness kept. Contention on a single key is rare in normal use.
 - **Spanner exact KNN** reads every row in the caller's scopes. Switch to ANN when one scope set
   exceeds about 50k vectors or p95 KNN exceeds 50 ms.

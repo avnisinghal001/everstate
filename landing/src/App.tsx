@@ -487,7 +487,7 @@ export default function App() {
           <div className="wrap">
             <Head kicker="Benchmarks" title="Measured, not promised.">
               40 questions reworded so they share almost no words with the memory that answers them, hidden among 200
-              look-alike memories, plus 48 questions memory cannot answer and a held-out set written separately. With samples
+              look-alike memories, plus 56 calibration questions memory cannot answer and a held-out set written separately. With samples
               this small, read the confidence interval, not the point. Reproduce it with{" "}
               <span className="mono">make bench-full</span>.
             </Head>
@@ -506,7 +506,7 @@ export default function App() {
                 {[["Redis · 1k memories", 5.4, true], ["Redis · 10k memories", 10.4, true], ["Exact scan · 1k", 91.1, false], ["Exact scan · 10k", 563.0, false]].map(([l, v, c]) => (
                   <div className="hbar" key={String(l)}><span>{l}</span><div className="track"><div className={`fill ${c ? "clay" : ""}`} style={{ transform: `scaleX(${Math.log10(Number(v) + 1) / Math.log10(600)})` }} /></div><span className="v">{Number(v).toFixed(1)}</span></div>
                 ))}
-                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>10× more memories roughly double Redis retrieval time; a brute-force scan gets 6× slower. Embedding a new question costs far more: 0.8–1.8 s with EmbeddingGemma on CPU in Docker, 0.2–0.3 s with its Q8 build. A repeated question is served from cache in about 1.5 ms.</p>
+                <p className="sub" style={{ marginTop: 18, marginBottom: 0 }}>10× more memories roughly double Redis retrieval time; a brute-force scan gets 6× slower. Embedding a new question costs far more: about 2 s with EmbeddingGemma on CPU in Docker (1.9–2.1 s in the latest run), 0.2–0.3 s with its Q8 build. A repeated question is served from cache in about 1.5 ms.</p>
               </div>
             </div>
             <div className="gov">

@@ -208,8 +208,11 @@ class MemoryService:
 
         * Each item is validated on its own; an invalid or forbidden one is reported in `errors`
           with its index and skipped.
-        * Several items for the same (scope, key) slot: the last one wins, the earlier ones are
-          counted in `replaced_in_file` and not written, so a file never adds intermediate versions.
+        * Several valid items for the same (scope, key) slot: the last one wins, the earlier ones
+          are counted in `replaced_in_file` and not written, so a file never adds intermediate
+          versions. Validation comes first, so an invalid later item never displaces a valid one.
+          This holds within one request; a client that batches a file must keep the items of a
+          slot in one request (the dashboard does, `web/src/lib/importBatches.ts`).
         * Direct (ACTIVE) writes: an identical ACTIVE memory makes the write a no-op (`unchanged`);
           the store decides this atomically.
         * Proposals get an id derived from (tenant, scope, kind, key, content), and the store

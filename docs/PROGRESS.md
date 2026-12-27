@@ -15,18 +15,20 @@ Plan: `docs/audit/MIGRATION_PLAN.md` (revision 2).
 | 7. Codebase cleanup and maintainability | done | `391dfaf` … `500c854`; see `CLEANUP_REPORT.md` |
 | 7a. Phase 7 review fixes | done | `da6e56a` … `c66b813`; see "Phase 7 review fixes" |
 | 7b. Manual-testing fixes (Redis + Ollama EmbeddingGemma) | done | `6696b3f`; see "Manual-testing fixes" |
-| 7c. Release-readiness pass | done, **uncommitted** (left for the maintainer to commit) | see "Release-readiness pass" |
+| 7c. Release-readiness pass | done | `6700124`; see "Release-readiness pass" |
+| 7d. Pre-merge cleanup | done | see "Pre-merge cleanup" |
 
 (Commit ids are those on `origin/unify/single-engine`; an earlier version of this table listed ids
 from a local history that was rebuilt before pushing.)
 
-Latest verification, 26 Dec 2026 (details under "Release-readiness pass"):
+Latest verification, 27 Dec 2026 (details under "Pre-merge cleanup" and "Release-readiness pass"):
 
 | Check | Result |
 |---|---|
-| `pytest` in-process + Redis 8.2 + Cloud Spanner emulator + Ollama EmbeddingGemma | **325 passed, 6 skipped** (in-process variants of cross-instance tests ×4; live Qdrant; live Pinecone) |
-| `pytest` in-process only (no external services) | 203 passed, 124 skipped |
-| `pytest` with a core-only install (no Google SDK, ADK or MCP) | 193 passed, 128 skipped |
+| `pytest` in-process + Redis 8.2 + Cloud Spanner emulator + Ollama EmbeddingGemma | **329 passed, 6 skipped** (in-process variants of cross-instance tests ×4; live Qdrant; live Pinecone) |
+| `pytest` without Redis or the Spanner emulator (Ollama running) | 207 passed, 128 skipped |
+| `pytest` with a core-only install (no Google SDK, ADK or MCP) | 193 passed, 128 skipped (26 Dec; not re-run) |
+| Dashboard unit tests (`cd web && npm test`, Node 22.18+) | 4 passed |
 | Fresh copy: `make install && make build && make test`, then serve | pass |
 | Dashboard `tsc` + `vite build`; landing `tsc` + build | pass |
 | Headless Chrome: every dashboard page and the import, System and recall journeys; landing at desktop and 390 px | pass; the only console error is the expected 401 before sign-in |
@@ -342,7 +344,7 @@ variants of cross-instance cases).
 |---|---|---|
 | Concurrent imports create duplicate proposals | "Already pending?" was a read before the write, so concurrent requests all saw nothing and all wrote | Imported proposals get an id derived from `(tenant, scope, kind, key, content)`. `plan_versioned_write` gains a create-once rule: a new write whose id is stored is a no-op returning the stored row. Every store already reads that row inside its transaction, so this is atomic on every backend and across instances. A reviewed proposal is not re-queued |
 | Concurrent transcript imports duplicate messages | Skipping turns stored by an earlier attempt was also read-then-append | A short lease on `(session, import id)` via the atomic `Directory.update`. A concurrent import gets 409 and can be retried. Deleting a session still allows importing it again |
-| Retrying a file with several values for one key adds versions | Items were written in file order, so a retry re-wrote the first value (a new version) and then the last (another) | The last value per `(scope, key)` wins within a request (`replaced_in_file`), and the dashboard applies the same rule across its 25-item requests |
+| Retrying a file with several values for one key adds versions | Items were written in file order, so a retry re-wrote the first value (a new version) and then the last (another) | The last value per `(scope, key)` wins within a request (`replaced_in_file`), and the dashboard never splits items that could share a slot across its 25-item requests (corrected in 7d) |
 | Objects, arrays, booleans accepted as key or content | `str()` coerced every field | `ImportItem.parse` requires strings for key, content, scope, scope id and kind, and a real number (not a boolean, string or NaN) for confidence |
 | Cached recalls bypass a raised similarity floor | The recall-cache key covered the query's own floor, not the configured one | The key fingerprints the effective floor, scoring weights and candidate pool, so a changed floor, or another instance configured differently on the same cache, misses |
 
@@ -471,10 +473,52 @@ agent writes are proposals. Each was run against this code:
 | Dashboard journeys (redis + Ollama + offline LLM, headless Chrome): every page; 32-item import with progress and partial result; System page; recall computed then cached | pass; only the expected 401 before sign-in |
 | Landing in headless Chrome, desktop and 390 px | no console errors, no horizontal overflow |
 
+## Pre-merge cleanup (27 Dec 2026)
+
+**Dashboard import kept only the last entry per key before validating it.** `lastPerSlot` dropped every earlier
+entry for a key, valid or not, and sent only the last. When the last one was invalid (content an object, an unknown
+kind), the valid earlier value was never sent: reproduced with the dashboard's own code on a two-item file (Zed,
+then an object), where the old dashboard stored nothing and a single API request stored "I use Zed.". The server
+was already right, because it validates every item before applying "last valid value wins".
+
+Fix: the dashboard no longer decides anything. `web/src/lib/importBatches.ts` splits a file into 25-item requests
+without ever separating items that could share a slot. Its grouping is coarser than the server's (it ignores the
+scope and all whitespace in the key, covering `str.strip()` and team-id normalisation), so items the server treats
+as one slot always reach it in one request. The server then validates, deduplicates and counts `replaced_in_file`,
+and the dashboard sums the counts. Batched and single-request imports therefore give the same result, on the first
+import and on a retry. A client that splits a file differently gets per-request behaviour, which the
+`import_memories` docstring now states.
+
+Regression tests (the bug was in the dashboard, so the service test guards behaviour that was already right; the
+other two cover the new batching, which did not exist before):
+- `test_an_invalid_later_entry_does_not_discard_an_earlier_valid_one` (service, in-process and Redis);
+- `test_dashboard_batches_give_the_same_result_as_one_request` runs the dashboard's batching in Node on a 47-item
+  file (repeated keys across batches, invalid later entries, team ids `Eng` / ` eng`, a non-object) and checks that
+  totals and stored versions equal a single request, twice. It skips without Node 22.18+;
+- `web/tests/importBatches.test.ts` (`npm test`, Node's built-in runner, no new dependency): slots are never split,
+  every item is sent once in file order, an oversized slot is sent alone.
+
+Headless Chrome on the built dashboard: a 34-item file with a valid `editor` first, an invalid `editor` and a
+second `pet` value later imported 32 active, 1 replaced and 1 failed, kept "I use Zed." and the later pet value at
+version 1, and three retries wrote nothing.
+
+Documentation: Phase 7c is committed (`6700124`); the calibration set has 56 unanswerable questions (the landing said
+48) and 117 questions in all (this file said 104); embedding latency, contended Redis write throughput and the
+relevance limitation now quote the latest run; the 25 Dec result file is named as the source of the scaling figures.
+
+| Check | Result |
+|---|---|
+| Full suite: in-process + Redis 8.2 + Spanner emulator + Ollama semantic | **329 passed, 6 skipped** (same 6 as before) |
+| Redis-backed tests / Spanner emulator | 120 passed / 9 passed |
+| Without Redis or the emulator | 207 passed, 128 skipped |
+| `npm test`, `npm run typecheck`, `npm run build` (dashboard); landing `tsc` + build | pass |
+| Fresh copy of the tree: `make install`, `make build`, `make test`, `npm test`, serve | pass; 207 passed, 128 skipped; `/api/health` ok, `/` redirects to `/login` |
+| Independent review files | byte-identical to the supplied copies, passing |
+
 ## Known limitations and remaining work
 
-- **Contended writes on Redis.** `WATCH` retries reach about 30–60 writes/s for 40 concurrent writers of one
-  key; correctness holds. After 50 lost races the write raises `Conflict` (HTTP 409) and the client should retry.
+- **Contended writes on Redis.** `WATCH` retries reach about 100 writes/s for 40 concurrent writers of one
+  key on 4 replicas (76–124 in the 26 Dec runs, 30–60 on 25 Dec); correctness holds. After 50 lost races the write raises `Conflict` (HTTP 409) and the client should retry.
 - **Concurrent consolidation is refused, not queued.** The second run gets 409. A run that crashes holds the
   session for up to `timeout × (retries + 1) + 60 s` (about 4 minutes with the defaults) before its lease expires.
 - **Late events beyond the skew window.** An observation whose timestamp is more than 5 s older than the session's
@@ -494,17 +538,17 @@ agent writes are proposals. Each was run against this code:
 - **Consolidation is synchronous** in the request. Move it to a queue if p95 end-session exceeds about 15 s.
 - **Deleting a team or agent** retires its id permanently and keeps its memories for tenant admins to review or delete.
   A retired id can never be reused, even after its memories are deleted. Recreating it raises 409; choose a new id.
-- **The relevance floor drops indirect answers.** At 0.32, EmbeddingGemma misses about 17% of answerable questions
-  whose answer needs inference (a steakhouse question against "Ada is vegetarian", cosine 0.25), and about 18% of
-  unanswerable questions that share surface features still return a memory ("favourite colour" against "favorite
-  programming language", 0.43). A bi-encoder alone cannot separate these. Callers can raise the floor per query;
+- **The relevance floor drops indirect answers.** At 0.32, on the held-out set EmbeddingGemma finds every direct
+  answer but only half of the memories needed for indirect questions (a dinner question against "is vegetarian"
+  scores about 0.2) and a third of those for multi-memory questions; 14–18% of unanswerable questions still return a
+  memory (latest run, `benchmarks/results/latest.md`). A bi-encoder alone cannot separate these. Callers can raise the floor per query;
   lowering it needs `EVERSTATE_RECALL_MIN_SIMILARITY`.
 - **Only EmbeddingGemma is calibrated.** Vertex `gemini-embedding-001` and OpenAI-compatible embedders keep the
   permissive 0.1 until calibrated with `benchmarks.run --suites relevance` (that needs their credentials; not done
-  here). The calibration set is 104 hand-written questions, so treat the floor as a measured default, not a guarantee.
+  here). The calibration set is 117 hand-written questions (61 answerable, 56 unanswerable; 48 more are held out), so treat the floor as a measured default, not a guarantee.
 - **No re-embedding tool** (audit EMB-MODEL). Switching to the faster Q8 EmbeddingGemma, or to any other model, hides
   existing memories until they are re-embedded.
-- **Embedding on CPU in Docker is slow** (0.7–1.9 s per query, BF16). Interactive recall pays this once per new query;
+- **Embedding on CPU in Docker is slow** (0.7–2.1 s per query across runs, BF16; 1.9–2.1 s in the latest). Interactive recall pays this once per new query;
   the import pays it once per memory, about 1 s each.
 - **Imports are create-once per proposal.** A proposal that was reviewed is never re-queued by importing the same
   content again; to re-propose it, change its wording. A concurrent import of the same transcript gets 409 and must
@@ -512,5 +556,6 @@ agent writes are proposals. Each was run against this code:
 - **The landing page is rebuilt from the deployed bundle.** Its Get started, Frameworks and Roadmap sections and the
   hero diagram were never committed; they were recovered from everstate.vercel.app's JavaScript and CSS.
 - **Redis persistence is reported, not enforced.** `durable` is `null` where `CONFIG` is blocked (Memorystore).
-- **The dashboard has no automated UI tests.** It was verified by type-check, build and a scripted headless walkthrough.
+- **The dashboard has no automated UI tests.** Only its import batching has unit tests; the rest was verified by
+  type-check, build and a scripted headless walkthrough.
 - **Local developer login sessions** live in process memory and are lost on restart (development only).
