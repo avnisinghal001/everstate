@@ -2,14 +2,10 @@
 
 The only place that decides *which* adapters run. Everything else depends on ports.
 
-Serving composition
--------------------
-serving=direct  store/index are used as configured.
-serving=redis   Redis becomes the hot tier in front of a durable store:
-                  store  = ReplicatedStore(primary=<configured store>, replica=RedisMemoryStore)
-                  index  = Redis vector index (Query Engine or Vector Sets)
-                The durable store stays the system of record; Redis serves reads.
-Any non-"none" cache wraps the embedder with CachedEmbedder.
+Wrapping applied here (see everstate.serving):
+    cache     SafeCache (fail-open) around any configured cache
+    embedder  ResilientEmbedder (timeout + retries), then CachedEmbedder unless cache=none
+    llm       ResilientLLM (timeout + retries, one typed LLMError)
 """
 
 from __future__ import annotations
@@ -17,7 +13,7 @@ from __future__ import annotations
 from everstate.config import Settings
 from everstate.registry import BuildContext, Registry, registry as default_registry
 from everstate.runtime import Runtime
-from everstate.serving import CachedEmbedder, ReplicatedStore
+from everstate.serving import CachedEmbedder, ResilientEmbedder, ResilientLLM, SafeCache
 
 
 def build_runtime(settings: Settings | None = None, *, registry: Registry | None = None) -> Runtime:
@@ -28,25 +24,23 @@ def build_runtime(settings: Settings | None = None, *, registry: Registry | None
     def make(port: str, name: str):  # noqa: ANN202
         return reg.build(port, name, settings, ctx)
 
-    embedder = make("embedder", settings.embedder)
-    cache = make("cache", settings.cache)
+    cache = SafeCache(make("cache", settings.cache))
+    embedder = ResilientEmbedder(make("embedder", settings.embedder), timeout=settings.embedding.timeout_seconds,
+                                 retries=settings.llm_settings.retries, batch_size=settings.embedding.batch_size)
     if settings.cache != "none":
         embedder = CachedEmbedder(embedder, cache, settings.recall.embedding_cache_ttl_seconds)
-
-    store = make("store", settings.store)
-    index = make("index", settings.index)
-    if settings.serving == "redis" and settings.store != "redis":
-        store = ReplicatedStore(primary=store, replica=make("store", "redis"))
-        index = make("index", "redis")
+    llm = ResilientLLM(make("llm", settings.llm),
+                       timeout=settings.llm_settings.timeout_seconds, retries=settings.llm_settings.retries)
 
     return Runtime(
         settings=settings,
         embedder=embedder,
-        llm=make("llm", settings.llm),
-        store=store,
-        index=index,
+        llm=llm,
+        store=make("store", settings.store),
+        index=make("index", settings.index),
         cache=cache,
         events=make("events", settings.events),
+        directory=make("directory", settings.directory),
         researcher=make("researcher", settings.researcher),
         ctx=ctx,
     )

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError } from "./api";
+import { errorMessage } from "./api";
 
 export interface ResourceState<T> {
   data: T | null;
@@ -38,8 +38,7 @@ export function useResource<T>(
       if (mounted.current) setData(next);
     } catch (cause) {
       if (!mounted.current) return;
-      const message = cause instanceof ApiError ? cause.message : cause instanceof Error ? cause.message : String(cause);
-      setError(message);
+      setError(errorMessage(cause));
     } finally {
       if (mounted.current) setLoading(false);
     }
@@ -51,35 +50,6 @@ export function useResource<T>(
   }, [enabled, ...deps]);
 
   return { data, loading, error, refresh, setData };
-}
-
-export function useMutation<TArgs extends unknown[], TResult>(
-  action: (...args: TArgs) => Promise<TResult>,
-): {
-  run: (...args: TArgs) => Promise<TResult | null>;
-  loading: boolean;
-  error: string | null;
-} {
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const actionRef = useRef(action);
-  actionRef.current = action;
-
-  const run = useCallback(async (...args: TArgs) => {
-    setLoading(true);
-    setError(null);
-    try {
-      return await actionRef.current(...args);
-    } catch (cause) {
-      const message = cause instanceof ApiError ? cause.message : cause instanceof Error ? cause.message : String(cause);
-      setError(message);
-      return null;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  return { run, loading, error };
 }
 
 export function useLocalStorage<T>(key: string, initial: T): [T, (value: T | ((prev: T) => T)) => void] {
@@ -108,26 +78,4 @@ export function useLocalStorage<T>(key: string, initial: T): [T, (value: T | ((p
   );
 
   return [value, update];
-}
-
-export function useInterval(callback: () => void, delay: number | null): void {
-  const saved = useRef(callback);
-  saved.current = callback;
-  useEffect(() => {
-    if (delay === null) return;
-    const id = window.setInterval(() => saved.current(), delay);
-    return () => window.clearInterval(id);
-  }, [delay]);
-}
-
-export function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
-  useEffect(() => {
-    const media = window.matchMedia(query);
-    const onChange = () => setMatches(media.matches);
-    media.addEventListener("change", onChange);
-    onChange();
-    return () => media.removeEventListener("change", onChange);
-  }, [query]);
-  return matches;
 }

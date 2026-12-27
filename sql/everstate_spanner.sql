@@ -1,11 +1,12 @@
--- Everstate memory table for Cloud Spanner (generated from everstate.adapters.google.spanner.ddl).
--- The VECTOR INDEX needs Spanner Enterprise (or Enterprise Plus); with EVERSTATE_GOOGLE_SPANNER_SEARCH=exact
--- skip it and COSINE_DISTANCE KNN works on any edition. Dimension must match EVERSTATE_EMBED_DIMENSIONS.
+-- Everstate schema for Cloud Spanner. Generated: PYTHONPATH=src python -m everstate ddl
+-- Exact KNN over the covering ByScope index works on every edition. Add the ANN vector index
+-- (python -m everstate ddl --ann) only on Enterprise edition. Embedding length must equal
+-- EVERSTATE_EMBED_DIMENSIONS (default 768).
 
 CREATE TABLE EverstateMemories (
-  TenantId STRING(128) NOT NULL,
+  TenantId STRING(320) NOT NULL,
   MemoryId STRING(64) NOT NULL,
-  ScopeKey STRING(320) NOT NULL,
+  ScopeKey STRING(640) NOT NULL,
   ScopeLevel STRING(16) NOT NULL,
   Kind STRING(16) NOT NULL,
   MemKey STRING(256) NOT NULL,
@@ -23,11 +24,35 @@ CREATE TABLE EverstateMemories (
 ) PRIMARY KEY (TenantId, MemoryId),
   ROW DELETION POLICY (OLDER_THAN(ExpiresAt, INTERVAL 0 DAY));
 
-CREATE INDEX EverstateMemoriesByKey ON EverstateMemories(TenantId, MemKey);
+CREATE INDEX EverstateMemoriesByKey ON EverstateMemories(TenantId, ScopeKey, MemKey, Status);
 
 CREATE INDEX EverstateMemoriesByUpdated ON EverstateMemories(TenantId, UpdatedAt DESC);
 
-CREATE VECTOR INDEX EverstateMemoriesByEmbedding ON EverstateMemories(Embedding)
-  STORING (ScopeKey, Kind, Status, ExpiresAt)
-  WHERE Embedding IS NOT NULL
-  OPTIONS (distance_type = 'COSINE');
+CREATE INDEX EverstateMemoriesByScope ON EverstateMemories(TenantId, ScopeKey, Status)
+  STORING (Kind, Embedding, EmbeddingModel, ExpiresAt);
+
+CREATE TABLE EverstateEvents (
+  TenantId STRING(320) NOT NULL,
+  EventId STRING(64) NOT NULL,
+  Ts TIMESTAMP NOT NULL,
+  Kind STRING(64) NOT NULL,
+  Actor STRING(320) NOT NULL,
+  SessionId STRING(640),
+  ScopeKey STRING(640),
+  Payload JSON NOT NULL,
+  ExpiresAt TIMESTAMP,
+) PRIMARY KEY (TenantId, EventId),
+  ROW DELETION POLICY (OLDER_THAN(ExpiresAt, INTERVAL 0 DAY));
+
+CREATE INDEX EverstateEventsByActorSession ON EverstateEvents(TenantId, Actor, SessionId, Ts);
+
+CREATE INDEX EverstateEventsByTs ON EverstateEvents(TenantId, Ts DESC);
+
+CREATE TABLE EverstateDirectory (
+  TenantId STRING(320) NOT NULL,
+  Kind STRING(32) NOT NULL,
+  Id STRING(128) NOT NULL,
+  Doc JSON NOT NULL,
+  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+) PRIMARY KEY (TenantId, Kind, Id);
+

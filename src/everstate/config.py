@@ -2,16 +2,18 @@
 
 Pick a profile, then override any single choice:
 
-    EVERSTATE_PROFILE=gcp            # spanner + vertex + bigquery, Redis serving tier
+    EVERSTATE_PROFILE=gcp            # spanner + vertex, Redis as cache
     EVERSTATE_EMBEDDER=vertex        # override one port
     EVERSTATE_REDIS_URL=redis://10.0.0.3:6379/0
 
 Profiles
 --------
-local  everything in-process; deterministic offline embedder + LLM (tests, laptops)
-redis  Redis 8 / Memorystore serves everything: store, vector index, cache, event stream
-gcp    Spanner (system of record + ANN), BigQuery (event log), Vertex AI (embeddings,
-       Gemini), Memorystore/Redis as the low-latency serving tier and cache
+local  everything in-process; deterministic offline embedder + LLM (tests, laptops).
+       Not durable: refused on Cloud Run unless EVERSTATE_ALLOW_EPHEMERAL=true.
+redis  Redis 8 / Memorystore serves everything: store, vector index, cache, event stream,
+       directory. Durable only as far as the Redis persistence configuration is.
+gcp    Spanner is the single system of record (memories with colocated exact KNN, events,
+       directory); Vertex AI for embeddings and Gemini; Redis/Memorystore as a cache only.
 """
 
 from __future__ import annotations
@@ -22,18 +24,28 @@ from typing import Any, Literal, Mapping
 from pydantic import BaseModel, Field
 
 from everstate.domain import ConfigurationError
+from everstate.ports import PORT_NAMES
 
 Profile = Literal["local", "redis", "gcp"]
-Serving = Literal["direct", "redis"]
 
 PROFILE_DEFAULTS: dict[str, dict[str, str]] = {
-    "local": {"store": "memory", "index": "memory", "cache": "memory", "events": "memory",
-              "embedder": "hashing", "llm": "offline", "researcher": "none", "serving": "direct"},
-    "redis": {"store": "redis", "index": "redis", "cache": "redis", "events": "redis",
-              "embedder": "hashing", "llm": "offline", "researcher": "none", "serving": "direct"},
-    "gcp":   {"store": "spanner", "index": "spanner", "cache": "redis", "events": "bigquery",
-              "embedder": "vertex", "llm": "gemini", "researcher": "none", "serving": "redis"},
+    "local": {"store": "memory", "index": "memory", "cache": "memory", "events": "memory", "directory": "memory",
+              "embedder": "hashing", "llm": "offline", "researcher": "none"},
+    "redis": {"store": "redis", "index": "redis", "cache": "redis", "events": "redis", "directory": "redis",
+              "embedder": "hashing", "llm": "offline", "researcher": "none"},
+    "gcp":   {"store": "spanner", "index": "spanner", "cache": "redis", "events": "spanner", "directory": "spanner",
+              "embedder": "vertex", "llm": "gemini", "researcher": "none"},
 }
+
+# Three different reasons an adapter must not serve production traffic by accident (audit OPS-01).
+# They are reported separately because they mean different things to an operator:
+#   NON_DURABLE    data lives in process memory and is lost on restart
+#   PROCESS_LOCAL  not shared between instances, but holds no data (a cache)
+#   STAND_IN       not a real model: output quality, not data, is affected
+NON_DURABLE = {"store": {"memory"}, "index": {"memory"}, "events": {"memory"}, "directory": {"memory"}}
+PROCESS_LOCAL = {"cache": {"memory"}}
+STAND_IN = {"embedder": {"hashing"}, "llm": {"offline"}}
+EPHEMERAL = {**NON_DURABLE, **PROCESS_LOCAL, **STAND_IN}
 
 
 class EmbeddingSettings(BaseModel):
@@ -47,12 +59,14 @@ class EmbeddingSettings(BaseModel):
 
 
 class LLMSettings(BaseModel):
-    model: str = "gemini-3.8-flash"
-    reasoning_model: str = "gemini-4-argon"
+    # Required for the gemini / openai_compatible adapters: no default, because a model id that
+    # does not exist in the caller's Vertex AI location only fails at request time.
+    model: str = ""
     temperature: float = 0.2
     base_url: str | None = None         # openai_compatible: e.g. http://127.0.0.1:18080/v1
     api_key: str | None = None
     timeout_seconds: float = 60.0
+    retries: int = 2                    # extra attempts on timeouts / 429 / 5xx, with jittered backoff
 
 
 class RedisSettings(BaseModel):
@@ -74,20 +88,16 @@ class RedisSettings(BaseModel):
 class GoogleSettings(BaseModel):
     project: str | None = None
     location: str = "global"            # Gemini / embeddings endpoint location
-    region: str = "us-central1"
     spanner_instance: str = "everstate-spanner"
     spanner_database: str = "everstate_memory"
     spanner_table: str = "EverstateMemories"
+    spanner_events_table: str = "EverstateEvents"
+    spanner_directory_table: str = "EverstateDirectory"
     spanner_vector_index: str = "EverstateMemoriesByEmbedding"
-    spanner_search: Literal["ann", "exact"] = "ann"   # ann requires Enterprise edition
+    # exact: COSINE_DISTANCE over the caller's scopes via the covering ByScope index (any edition,
+    #        strongly consistent). ann: APPROX_COSINE_DISTANCE vector index (Enterprise edition).
+    spanner_search: Literal["ann", "exact"] = "exact"
     spanner_num_leaves_to_search: int = 16
-    firestore_database: str = "(default)"
-    firestore_collection: str = "everstate_memories"
-    bigquery_dataset: str = "everstate_telemetry"
-    bigquery_events_table: str = "everstate_events"
-    vector_search_index: str | None = None            # projects/…/indexes/…
-    vector_search_endpoint: str | None = None         # projects/…/indexEndpoints/…
-    vector_search_deployed_index_id: str | None = None
 
 
 class VectorDBSettings(BaseModel):
@@ -102,10 +112,40 @@ class VectorDBSettings(BaseModel):
     timeout_seconds: float = 10.0
 
 
+# Relevance floors (minimum cosine similarity for a memory to be recalled), per embedding model
+# family. Similarity scales differ widely between models, so no single global floor works: for
+# EmbeddingGemma the old global 0.1 sat below the best match of every unanswerable question, so
+# recall always returned k memories. Each entry is the threshold that maximises Youden's J
+# (answers kept + unanswerable questions left empty) on the benchmark's positive and negative
+# questions: `python -m benchmarks.run --suites relevance --embedders ollama` prints it.
+# A model without an entry uses DEFAULT_MIN_SIMILARITY, which filters only near-orthogonal noise;
+# calibrate it the same way and set EVERSTATE_RECALL_MIN_SIMILARITY (an explicit value always wins).
+CALIBRATED_MIN_SIMILARITY: dict[str, float] = {
+    # 2026-12-26. Calibration (67 relevant pairs, 56 unanswerable): Youden-optimal at 0.32-0.34 (J 0.565 /
+    # 0.568, a tie; the lower floor keeps answers). Held-out set, never used to choose: 56% of relevant
+    # memories found (every direct one, half of the indirect ones), 82-86% of unanswerable questions
+    # empty; 0.1 found 75-94% but left 4% empty. Indirect answers score ~0.2, where 72-81% of
+    # unanswerable questions also have a match, so no similarity floor recovers them (docs/PROGRESS.md).
+    "embeddinggemma": 0.32,
+}
+DEFAULT_MIN_SIMILARITY = 0.1
+
+
+def min_similarity_for(model_id: str, configured: float | None = None) -> tuple[float, str]:
+    """(floor, source) for an embedding model: the configured value, else its calibrated floor,
+    else the permissive default. Model ids match by family: `embeddinggemma:latest` -> `embeddinggemma`."""
+    if configured is not None:
+        return configured, "configured"
+    family = model_id.split(":", 1)[0].strip().lower()
+    if family in CALIBRATED_MIN_SIMILARITY:
+        return CALIBRATED_MIN_SIMILARITY[family], "calibrated"
+    return DEFAULT_MIN_SIMILARITY, "default (uncalibrated)"
+
+
 class RecallSettings(BaseModel):
     k: int = 8
     candidate_multiplier: int = 4       # fetch k * m candidates before re-scoring/arbitration
-    min_similarity: float = 0.1          # cosine floor; embedding models differ in scale, tune per model
+    min_similarity: float | None = None  # cosine floor; None = calibrated per model (min_similarity_for)
     w_similarity: float = 0.75
     w_recency: float = 0.15
     w_confidence: float = 0.10
@@ -116,22 +156,29 @@ class RecallSettings(BaseModel):
     embedding_cache_ttl_seconds: int = 7 * 24 * 3600
 
 
+class RetentionSettings(BaseModel):
+    observation_days: float = 30.0      # raw chat/tool activity; 0 = keep until deleted
+    consolidation_event_limit: int = 2000   # events per session read by one consolidation run
+
+
 class Settings(BaseModel):
     profile: Profile = "local"
     store: str = ""
     index: str = ""
     cache: str = ""
     events: str = ""
+    directory: str = ""
     embedder: str = ""
     llm: str = ""
     researcher: str = ""
-    serving: Serving | Literal[""] = ""
+    allow_ephemeral: bool = False       # permit in-process adapters on Cloud Run (demos only)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     llm_settings: LLMSettings = Field(default_factory=LLMSettings)
     redis: RedisSettings = Field(default_factory=RedisSettings)
     google: GoogleSettings = Field(default_factory=GoogleSettings)
     vectordb: VectorDBSettings = Field(default_factory=VectorDBSettings)
     recall: RecallSettings = Field(default_factory=RecallSettings)
+    retention: RetentionSettings = Field(default_factory=RetentionSettings)
 
     def model_post_init(self, _: Any) -> None:
         defaults = PROFILE_DEFAULTS.get(self.profile)
@@ -140,11 +187,38 @@ class Settings(BaseModel):
         for name, value in defaults.items():
             if not getattr(self, name):
                 setattr(self, name, value)
-        if self.serving == "redis" and self.store == "redis":
-            self.serving = "direct"     # Redis already is the store
 
     def describe(self) -> dict[str, str]:
-        return {p: getattr(self, p) for p in ("profile", "store", "index", "cache", "events", "embedder", "llm", "researcher", "serving")}
+        return {p: getattr(self, p) for p in ("profile", *PORT_NAMES)}
+
+    def _ports_in(self, table: Mapping[str, set[str]]) -> dict[str, str]:
+        return {p: getattr(self, p) for p, names in table.items() if getattr(self, p) in names}
+
+    def ephemeral_ports(self) -> dict[str, str]:
+        """Ports configured with an in-process or stand-in adapter (refused on Cloud Run)."""
+        return self._ports_in(EPHEMERAL)
+
+    def non_durable_ports(self) -> dict[str, str]:
+        """Ports whose data is lost when the process restarts."""
+        return self._ports_in(NON_DURABLE)
+
+    def stand_in_ports(self) -> dict[str, str]:
+        """Model ports served by a stand-in (rule-based LLM, hashing embedder)."""
+        return self._ports_in(STAND_IN)
+
+    def check_deployable(self, env: Mapping[str, str] | None = None) -> None:
+        """Refuse to serve production traffic from adapters that silently lose data (OPS-01).
+
+        Cloud Run sets K_SERVICE. Opt out only for throwaway demos with EVERSTATE_ALLOW_EPHEMERAL=true.
+        """
+        env = os.environ if env is None else env
+        if not env.get("K_SERVICE") or self.allow_ephemeral:
+            return
+        bad = self.ephemeral_ports()
+        if bad:
+            raise ConfigurationError(
+                f"refusing to start on Cloud Run with non-durable or stand-in adapters {bad}; "
+                "set EVERSTATE_PROFILE=gcp (or redis) or EVERSTATE_ALLOW_EPHEMERAL=true for a throwaway demo")
 
     # ------------------------------------------------------------------ env loading
     @classmethod
@@ -170,26 +244,26 @@ class Settings(BaseModel):
             index=get("INDEX", ""),
             cache=get("CACHE", ""),
             events=get("EVENTS", ""),
+            directory=get("DIRECTORY", ""),
             embedder=get("EMBEDDER", ""),
             llm=get("LLM", ""),
             researcher=get("RESEARCHER", ""),
-            serving=get("SERVING", ""),
+            allow_ephemeral=str(get("ALLOW_EPHEMERAL", "false")).strip().lower() in ("1", "true", "yes"),
             embedding=EmbeddingSettings(**section(EmbeddingSettings, "EMBED_")),
             llm_settings=LLMSettings(**section(
                 LLMSettings, "LLM_",
-                {"model": "EVERSTATE_CHAT_MODEL", "reasoning_model": "EVERSTATE_REASONING_MODEL",
-                 "base_url": "OPENAI_BASE_URL", "api_key": "OPENAI_API_KEY"},
+                {"model": "EVERSTATE_CHAT_MODEL", "base_url": "OPENAI_BASE_URL", "api_key": "OPENAI_API_KEY"},
             )),
             redis=RedisSettings(**section(RedisSettings, "REDIS_")),
             google=GoogleSettings(**section(
                 GoogleSettings, "GOOGLE_",
-                {"project": "GOOGLE_CLOUD_PROJECT", "region": "GOOGLE_CLOUD_REGION",
-                 "spanner_instance": "SPANNER_INSTANCE", "spanner_database": "SPANNER_DATABASE",
-                 "bigquery_dataset": "BIGQUERY_DATASET"},
+                {"project": "GOOGLE_CLOUD_PROJECT",
+                 "spanner_instance": "SPANNER_INSTANCE", "spanner_database": "SPANNER_DATABASE"},
             )),
             vectordb=VectorDBSettings(**section(
                 VectorDBSettings, "",
                 {"qdrant_api_key": "QDRANT_API_KEY", "pinecone_api_key": "PINECONE_API_KEY"},
             )),
             recall=RecallSettings(**section(RecallSettings, "RECALL_")),
+            retention=RetentionSettings(**section(RetentionSettings, "RETENTION_")),
         )

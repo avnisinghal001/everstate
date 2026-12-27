@@ -1,3 +1,6 @@
+# LEGACY: nothing in the service reads or writes these datasets since the unification (events live in
+# Spanner EverstateEvents). They are kept so `terraform apply` never deletes existing data; drop them
+# deliberately, after exporting anything you need.
 # BigQuery Dataset for ADK agent telemetry and AI summarization models
 resource "google_bigquery_dataset" "agent_telemetry" {
   dataset_id                 = var.bq_dataset_id

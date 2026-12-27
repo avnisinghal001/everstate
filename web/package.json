@@ -9,6 +9,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -b --pretty false",
+    "test": "node --test tests/importBatches.test.ts",
     "check": "npm run typecheck && npm run build"
   },
   "engines": {

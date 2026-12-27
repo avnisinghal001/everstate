@@ -4,18 +4,6 @@ export function cn(...values: ClassValue[]): string {
   return clsx(values);
 }
 
-export function asArray<T>(value: T[] | null | undefined): T[] {
-  return Array.isArray(value) ? value : [];
-}
-
-export function firstString(...values: unknown[]): string {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim()) return value;
-    if (typeof value === "number") return String(value);
-  }
-  return "";
-}
-
 export function formatNumber(value: unknown): string {
   const n = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(n)) return "—";
@@ -24,16 +12,14 @@ export function formatNumber(value: unknown): string {
   return new Intl.NumberFormat("en-US").format(n);
 }
 
-export function formatPercent(value: unknown, digits = 0): string {
-  const n = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(n)) return "—";
-  const pct = n <= 1 ? n * 100 : n;
-  return `${pct.toFixed(digits)}%`;
+function toDate(value: unknown): Date {
+  // Numbers are epoch milliseconds; strings are ISO timestamps.
+  return typeof value === "number" ? new Date(value) : new Date(String(value));
 }
 
 export function formatDate(value: unknown): string {
   if (!value) return "—";
-  const date = new Date(String(value));
+  const date = toDate(value);
   if (Number.isNaN(date.getTime())) return String(value);
   return new Intl.DateTimeFormat("en-US", {
     month: "short",
@@ -45,7 +31,7 @@ export function formatDate(value: unknown): string {
 
 export function timeAgo(value: unknown): string {
   if (!value) return "—";
-  const date = new Date(String(value));
+  const date = toDate(value);
   if (Number.isNaN(date.getTime())) return String(value);
   const diff = Date.now() - date.getTime();
   const minutes = Math.round(diff / 60_000);
@@ -56,14 +42,6 @@ export function timeAgo(value: unknown): string {
   const days = Math.round(hours / 24);
   if (days < 30) return `${days}d ago`;
   return formatDate(value);
-}
-
-export function titleCase(value: unknown): string {
-  const text = String(value ?? "");
-  return text
-    .replace(/[_-]+/g, " ")
-    .replace(/\b\w/g, (letter) => letter.toUpperCase())
-    .trim();
 }
 
 export function truncate(value: unknown, length = 120): string {
@@ -87,21 +65,6 @@ export function prettyJson(value: unknown): string {
   } catch {
     return String(value);
   }
-}
-
-export function parseJson<T = unknown>(value: string, fallback: T): T {
-  try {
-    return JSON.parse(value) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-export function fileSize(bytes: number): string {
-  if (!Number.isFinite(bytes)) return "—";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function copyText(text: string): Promise<void> {

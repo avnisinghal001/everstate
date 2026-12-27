@@ -44,6 +44,11 @@ class Keys:
     def by_key(self, tenant_id: str, key: str) -> str:
         return f"{self.p}:k:{{{tenant_tag(tenant_id)}}}:{key}"
 
+    def active(self, tenant_id: str, scope_key: str, key: str) -> str:
+        """SET of ACTIVE ids for one (scope, key): normally a single id. Versioned writes WATCH
+        only this set, so their cost does not grow with a key's version history."""
+        return f"{self.p}:a:{{{tenant_tag(tenant_id)}}}:{scope_tag(scope_key)}:{key}"
+
     def vectorset(self, tenant_id: str) -> str:
         return f"{self.p}:vs:{{{tenant_tag(tenant_id)}}}"
 

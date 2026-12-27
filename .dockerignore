@@ -17,3 +17,7 @@ web/.vite
 terraform/.terraform
 *.tfstate
 *.tfvars
+landing/
+docs/
+benchmarks/results/
+**/node_modules

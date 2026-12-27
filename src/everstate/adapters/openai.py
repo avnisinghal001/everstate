@@ -77,8 +77,9 @@ def build_llm(settings: Any, ctx: Any) -> OpenAICompatibleLLM:
     llm = settings.llm_settings
     client = _client(llm.base_url, llm.api_key, llm.timeout_seconds)
     ctx.on_close(client.aclose)
-    model = llm.model if not llm.model.startswith("gemini") else "gpt-6-luna"
-    return OpenAICompatibleLLM(client, model, llm.temperature)
+    if not llm.model:
+        raise ConfigurationError("set EVERSTATE_LLM_MODEL to the model id your OpenAI-compatible endpoint serves")
+    return OpenAICompatibleLLM(client, llm.model, llm.temperature)
 
 
 def build_embedder(settings: Any, ctx: Any) -> OpenAICompatibleEmbedder:

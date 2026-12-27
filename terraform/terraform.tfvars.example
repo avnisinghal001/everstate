@@ -1,21 +1,26 @@
-# Example Terraform Variable Values for Google ADK 2.0 Multi-Agent Demo
-# Rename to terraform.tfvars to use with `terraform apply`
+# Example values for the Everstate Terraform module. Copy to terraform.tfvars (git-ignored).
 
 project_id          = "your-gcp-project-id"
 region              = "us-central1"
-model_name           = "gemini-3.8-flash"
-reasoning_model_name = "gemini-4-argon"
-bq_dataset_id       = "agent_telemetry"
-bq_table_id         = "agent_logs"
 spanner_instance_id = "everstate-spanner"
 spanner_database_id = "everstate_memory"
-otel_to_cloud       = true
 
-# Optional Identity-Aware Proxy (IAP) & Reverse Proxy Configuration
+# Gemini model for chat and consolidation: use an id that exists in your Vertex AI location.
+model_name = "your-gemini-model-id"
+
+# Who may sign in (emails, domains or *), which domains form shared organisations, and their admins.
+allowed_email_domains = "example.com"
+org_domains           = "example.com"
+admins                = "admin@example.com"
+
+# Optional: a Memorystore/Redis URL for the recall and embedding cache (not provisioned here).
+# redis_url = "redis://10.0.0.3:6379/0"
+# max_instances = 4
+
+# Optional Identity-Aware Proxy in front of the service.
 # iap_enabled           = true
 # iap_expected_audience = "/projects/123456789012/global/backendServices/your-backend-service-id"
-# iap_header_name       = "x-goog-iap-jwt-assertion"
-# iap_proxy_url         = "https://app.example.com"
 
-# Optional list of additional IAM members authorized to invoke backend Cloud Run services
-# authorized_invoker_members = ["user:developer@example.com"]
+# Legacy BigQuery dataset kept only so `apply` never deletes existing data.
+# bq_dataset_id = "everstate_telemetry"
+# bq_table_id   = "agent_logs"

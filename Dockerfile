@@ -1,8 +1,7 @@
-# One image for every Everstate service. Pick the service with SERVICE_MODULE:
-#   src.ui_service.server (console, default) · src.interview_agent.server · src.preference_agent.server
+# The Everstate service: API + dashboard in one image.
 
 # ---------------------------------------------------------------------------
-# 1. Build the Vite frontend
+# 1. Build the dashboard
 # ---------------------------------------------------------------------------
 FROM node:24-alpine AS web
 WORKDIR /web
@@ -12,14 +11,14 @@ COPY web/ ./
 RUN npm run build
 
 # ---------------------------------------------------------------------------
-# 2. Python runtime
+# 2. Python runtime (core + Google Cloud adapters)
 # ---------------------------------------------------------------------------
 FROM python:3.13-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PORT=8080 \
-    SERVICE_MODULE=src.ui_service.server
+    EVERSTATE_WEB_DIST=/app/web/dist
 
 WORKDIR /app
 
@@ -37,4 +36,5 @@ RUN uv pip install --system --no-cache --no-deps . \
 USER everstate
 EXPOSE 8080
 
-CMD ["sh", "-c", "exec python -m ${SERVICE_MODULE}"]
+# Refuses to start on Cloud Run with in-memory adapters unless EVERSTATE_ALLOW_EPHEMERAL=true.
+CMD ["python", "-m", "everstate", "serve"]

@@ -1,0 +1,282 @@
+{
+  "timestamp": "2026-12-25T11:47:39Z",
+  "everstate": "2.0.0",
+  "machine": "Darwin arm64 \u00b7 Python 3.14.5",
+  "redis_vectorset_quant": "Q8",
+  "runs": [
+    {
+      "backend": "local",
+      "embedder": "hashing",
+      "embedding_model": "hashing-v1",
+      "dimensions": 768,
+      "index_engine": "exact-bruteforce",
+      "corpus": 1000,
+      "remember_per_s": 3800.8,
+      "quality": {
+        "recall@1": 0.15,
+        "recall@1_ci95": [
+          0.071,
+          0.291
+        ],
+        "recall@5": 0.15,
+        "recall@5_ci95": [
+          0.071,
+          0.291
+        ],
+        "mrr": 0.15,
+        "n": 40,
+        "misses": [
+          {
+            "key": "diet",
+            "got": [
+              "d564"
+            ]
+          },
+          {
+            "key": "commute",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "pet",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "home_city",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "allergy",
+            "got": [
+              "notifications"
+            ]
+          },
+          {
+            "key": "birthday",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "languages_spoken",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "hobby",
+            "got": [
+              "diet"
+            ]
+          },
+          {
+            "key": "coffee",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "meeting_time",
+            "got": [
+              "pronouns"
+            ]
+          }
+        ]
+      },
+      "latency": {
+        "query_embed_ms": {
+          "p50": 0.178,
+          "p95": 0.642
+        },
+        "recall_cold_ms": {
+          "p50": 72.696,
+          "p95": 122.208,
+          "p99": 245.418
+        },
+        "recall_e2e_ms": {
+          "p50": 73.525,
+          "p95": 109.639
+        },
+        "recall_warm_ms": {
+          "p50": 0.136,
+          "p95": 0.404,
+          "p99": 0.601
+        }
+      },
+      "precedence": {
+        "accuracy": 1.0,
+        "cases": 3
+      },
+      "consolidation": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "fabricated_accepted": [],
+        "candidates": 8
+      },
+      "concurrency": {
+        "writers": 40,
+        "replicas": 1,
+        "versions": 40,
+        "active": 1,
+        "writes_per_s": 2175.5
+      }
+    },
+    {
+      "backend": "redis",
+      "embedder": "hashing",
+      "embedding_model": "hashing-v1",
+      "dimensions": 768,
+      "index_engine": "query_engine",
+      "corpus": 1000,
+      "remember_per_s": 313.2,
+      "quality": {
+        "recall@1": 0.15,
+        "recall@1_ci95": [
+          0.071,
+          0.291
+        ],
+        "recall@5": 0.15,
+        "recall@5_ci95": [
+          0.071,
+          0.291
+        ],
+        "mrr": 0.15,
+        "n": 40,
+        "misses": [
+          {
+            "key": "diet",
+            "got": [
+              "d564"
+            ]
+          },
+          {
+            "key": "commute",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "pet",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "home_city",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "allergy",
+            "got": [
+              "notifications"
+            ]
+          },
+          {
+            "key": "birthday",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "languages_spoken",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "hobby",
+            "got": [
+              "diet"
+            ]
+          },
+          {
+            "key": "coffee",
+            "got": [
+              "pronouns"
+            ]
+          },
+          {
+            "key": "meeting_time",
+            "got": [
+              "pronouns"
+            ]
+          }
+        ]
+      },
+      "latency": {
+        "query_embed_ms": {
+          "p50": 0.198,
+          "p95": 0.296
+        },
+        "recall_cold_ms": {
+          "p50": 6.784,
+          "p95": 11.013,
+          "p99": 33.601
+        },
+        "recall_e2e_ms": {
+          "p50": 7.279,
+          "p95": 33.72
+        },
+        "recall_warm_ms": {
+          "p50": 1.26,
+          "p95": 2.097,
+          "p99": 3.024
+        }
+      },
+      "precedence": {
+        "accuracy": 1.0,
+        "cases": 3
+      },
+      "consolidation": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "fabricated_accepted": [],
+        "candidates": 8
+      },
+      "concurrency": {
+        "writers": 40,
+        "replicas": 4,
+        "versions": 40,
+        "active": 1,
+        "writes_per_s": 47.7
+      }
+    }
+  ],
+  "scaling": [
+    {
+      "backend": "local",
+      "corpus": 1040,
+      "index_engine": "exact-bruteforce",
+      "p50": 91.122,
+      "p95": 146.225
+    },
+    {
+      "backend": "local",
+      "corpus": 10040,
+      "index_engine": "exact-bruteforce",
+      "p50": 563.004,
+      "p95": 806.329
+    },
+    {
+      "backend": "redis",
+      "corpus": 1040,
+      "index_engine": "query_engine",
+      "p50": 5.372,
+      "p95": 8.409
+    },
+    {
+      "backend": "redis",
+      "corpus": 10040,
+      "index_engine": "query_engine",
+      "p50": 10.384,
+      "p95": 19.503
+    }
+  ]
+}

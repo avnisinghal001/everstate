@@ -1,25 +1,42 @@
-"""Redis as the memory system of record (or as the hot serving replica of one).
+"""Redis as the memory system of record (the `redis` profile).
 
 Layout per tenant (all keys share the `{tenant}` hash tag):
     es:m:{t}:<id>    HASH  doc=<json>, t, s, k, st, u   (+ vec when the Query Engine index is colocated)
     es:z:{t}         ZSET  id -> updated_at              (newest-first listing)
-    es:k:{t}:<key>   SET   ids sharing a canonical key   (arbitration / supersession lookups)
+    es:k:{t}:<key>   SET   ids sharing a canonical key   (history / find by key)
+    es:a:{t}:<s>:<key> SET ACTIVE ids for one (scope, key) (what versioned writes WATCH)
 Session-scope memories get PEXPIREAT so working memory evaporates on its own.
+
+Atomicity: write_versioned and update_many run through `optimistic()`: WATCH the active set
+and the rows read, then MULTI/EXEC, retrying on WatchError. Every key of a tenant shares the
+`{tenant}` hash tag, so the transaction is single-slot in cluster mode.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import Any, Mapping, Sequence
+import logging
+import random
+from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeVar
 
-from everstate.domain import Memory, MemoryKind, MemoryStatus, Scope
-
+from everstate.domain import (
+    Conflict, Memory, MemoryKind, MemoryStatus, Scope, VersionedWrite, plan_versioned_write,
+)
 from everstate.vectors import from_float32_bytes, to_float32_bytes
 
 from .client import Keys, scope_tag, shared_client, tenant_tag
 
+try:
+    from redis.exceptions import WatchError
+except ImportError:  # pragma: no cover - redis is a core dependency
+    WatchError = Exception  # type: ignore[assignment,misc]
+
+log = logging.getLogger("everstate.redis.store")
 _SCAN_BATCH = 200
 _SCAN_CAP = 5_000
+TX_RETRIES = 50   # optimistic-transaction attempts before giving up with Conflict
+T = TypeVar("T")
 
 
 class RedisMemoryStore:
@@ -45,6 +62,11 @@ class RedisMemoryStore:
         pipe.hset(key, mapping=self._fields(m))
         pipe.zadd(self._k.timeline(m.tenant_id), {m.id: m.updated_at})
         pipe.sadd(self._k.by_key(m.tenant_id, m.key), m.id)
+        active = self._k.active(m.tenant_id, m.scope.key, m.key)
+        if m.status is MemoryStatus.ACTIVE:
+            pipe.sadd(active, m.id)
+        else:
+            pipe.srem(active, m.id)
         if m.expires_at is not None:
             pipe.pexpireat(key, int(m.expires_at * 1000))
 
@@ -59,6 +81,16 @@ class RedisMemoryStore:
                 self._write(pipe, m)
             await pipe.execute()
 
+    @staticmethod
+    def _decode(doc: bytes | None, emb: bytes | None) -> Memory | None:
+        if not doc:
+            return None
+        data = json.loads(doc)
+        if emb:
+            data["embedding"] = from_float32_bytes(emb)
+        m = Memory.from_dict(data)
+        return None if m.expired else m
+
     async def get_many(self, tenant_id: str, ids: Sequence[str]) -> list[Memory]:
         if not ids:
             return []
@@ -66,16 +98,61 @@ class RedisMemoryStore:
             for i in ids:
                 pipe.hmget(self._k.memory(tenant_id, i), ["doc", "emb"])
             rows = await pipe.execute()
-        out = []
-        for doc, emb in rows:
-            if doc:
-                data = json.loads(doc)
-                if emb:
-                    data["embedding"] = from_float32_bytes(emb)
-                m = Memory.from_dict(data)
-                if not m.expired:
-                    out.append(m)
+        return [m for doc, emb in rows if (m := self._decode(doc, emb)) is not None]
+
+    async def _read_watched(self, pipe: Any, tenant_id: str, ids: Sequence[str]) -> dict[str, Memory]:
+        """Read rows on a pipeline in immediate (WATCH) mode."""
+        out: dict[str, Memory] = {}
+        for i in ids:
+            doc, emb = await pipe.hmget(self._k.memory(tenant_id, i), ["doc", "emb"])
+            m = self._decode(doc, emb)
+            if m is not None:
+                out[i] = m
         return out
+
+    async def write_versioned(self, memory: Memory, *, expect: MemoryStatus | None = None) -> VersionedWrite:
+        t = memory.tenant_id
+        active_key = self._k.active(t, memory.scope.key, memory.key)
+
+        async def attempt(pipe: Any) -> VersionedWrite:
+            await pipe.watch(active_key, self._k.memory(t, memory.id))
+            ids = [i.decode() for i in await pipe.smembers(active_key)]
+            if ids:
+                await pipe.watch(*[self._k.memory(t, i) for i in ids])
+            rows = await self._read_watched(pipe, t, list(dict.fromkeys([*ids, memory.id])))
+            active = [m for i, m in rows.items() if i in ids
+                      and m.scope == memory.scope and m.key == memory.key and m.status is MemoryStatus.ACTIVE]
+            outcome, writes = plan_versioned_write(memory, active, rows.get(memory.id), expect)
+            pipe.multi()
+            for m in writes:
+                self._write(pipe, m)
+            await pipe.execute()
+            return outcome
+
+        return await optimistic(self._r, attempt, what=f"write_versioned for key {memory.key!r}")
+
+    async def update_many(self, tenant_id: str, ids: Sequence[str],
+                          fn: Callable[[Memory], Memory | None]) -> list[Memory]:
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return []
+
+        async def attempt(pipe: Any) -> list[Memory]:
+            await pipe.watch(*[self._k.memory(tenant_id, i) for i in ids])
+            rows = await self._read_watched(pipe, tenant_id, ids)
+            changed = []
+            for i in ids:
+                if i in rows and (new := fn(rows[i])) is not None:
+                    if new.id != i or new.tenant_id != tenant_id:
+                        raise ValueError("update_many must not change id or tenant")
+                    changed.append(new)
+            pipe.multi()
+            for m in changed:
+                self._write(pipe, m)
+            await pipe.execute()
+            return changed
+
+        return await optimistic(self._r, attempt, what="update_many")
 
     async def find(
         self,
@@ -129,14 +206,54 @@ class RedisMemoryStore:
             pipe.zrem(self._k.timeline(tenant_id), *ids)
             for m in docs:
                 pipe.srem(self._k.by_key(tenant_id, m.key), m.id)
+                pipe.srem(self._k.active(tenant_id, m.scope.key, m.key), m.id)
             results = await pipe.execute()
         return sum(int(r) for r in results[: len(ids)])
 
     async def health(self) -> Mapping[str, Any]:
-        try:
-            return {"ok": bool(await self._r.ping()), "backend": "redis"}
-        except Exception as exc:  # pragma: no cover - network
-            return {"ok": False, "backend": "redis", "error": str(exc)}
+        return {**await ping(self._r), "atomic": "watch/multi", "persistence": await persistence(self._r)}
+
+
+async def optimistic(client: Any, attempt: Callable[[Any], Awaitable[T]], *, what: str) -> T:
+    """Run `attempt(pipe)` as a Redis optimistic transaction and retry it when a watched key changes.
+
+    `attempt` WATCHes keys and reads them in immediate mode, then calls `pipe.multi()`, queues its
+    writes and executes. EXEC fails with WatchError if anything watched changed meanwhile; the
+    attempt is then rerun after a short jittered pause (to de-synchronise competing writers).
+    """
+    for n in range(TX_RETRIES):
+        async with client.pipeline(transaction=True) as pipe:
+            try:
+                return await attempt(pipe)
+            except WatchError:
+                await asyncio.sleep(random.uniform(0, 0.002 * (n + 1)))
+    raise Conflict(f"{what} kept losing races; retry later")
+
+
+async def ping(client: Any) -> dict[str, Any]:
+    """Health probe shared by every Redis adapter."""
+    try:
+        return {"ok": bool(await client.ping()), "backend": "redis"}
+    except Exception as exc:  # pragma: no cover - network
+        return {"ok": False, "backend": "redis", "error": str(exc)}
+
+
+async def persistence(client: Any) -> dict[str, Any]:
+    """Whether this Redis keeps data across a restart: AOF on, or RDB snapshots scheduled.
+    `durable` is None when it cannot be determined (managed services often block CONFIG)."""
+    out: dict[str, Any] = {"aof": None, "rdb_save": None, "durable": None}
+    try:
+        info = await client.info("persistence")
+        out["aof"] = bool(int(info.get("aof_enabled", 0)))
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return out
+    try:
+        save = (await client.config_get("save")).get("save", "")
+        out["rdb_save"] = save or ""
+        out["durable"] = out["aof"] or bool(save.strip())
+    except Exception:  # noqa: BLE001 - CONFIG is disabled on Memorystore and some hosts
+        out["durable"] = True if out["aof"] else None
+    return out
 
 
 def build_store(settings: Any, ctx: Any) -> RedisMemoryStore:

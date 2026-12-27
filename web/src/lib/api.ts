@@ -1,28 +1,27 @@
 import type {
-  AntigravitySession,
+  ActivityEvent,
+  Agent,
+  ApiKey,
   AuthConfig,
-  BackendStatus,
-  EvalCase,
-  EvolveResult,
-  Extractor,
-  IngestConfig,
-  IngestService,
-  JobRecord,
-  JobSnapshot,
-  LakehouseSession,
-  LogRecord,
-  MemoryRecord,
-  PreferenceRecord,
-  Scorecard,
-  ScopeIds,
-  SecurityPolicy,
-  StagedCommit,
-  StudioCategory,
-  StudioEntity,
-  StudioSession,
-  StudioState,
-  TreePayload,
+  AuthMe,
+  ChatResponse,
+  ConsolidationResult,
+  Describe,
+  Health,
+  ImportResult,
+  Me,
+  Memory,
+  MemoryKind,
+  RecallResponse,
+  ScopeLevel,
+  SessionSummary,
+  Team,
 } from "./types";
+
+/** A human-readable message for any thrown value (API errors carry the server's detail). */
+export function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
 
 export class ApiError extends Error {
   status: number;
@@ -40,242 +39,138 @@ type Query = Record<string, string | number | boolean | null | undefined>;
 
 function withQuery(path: string, query?: Query): string {
   if (!query) return path;
-  const entries = Object.entries(query).filter(([, value]) => value !== undefined && value !== null && value !== "");
-  if (!entries.length) return path;
   const params = new URLSearchParams();
-  for (const [key, value] of entries) params.set(key, String(value));
-  return `${path}?${params.toString()}`;
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+  }
+  const qs = params.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+function describeDetail(detail: unknown, status: number): string {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    // FastAPI validation errors: [{loc, msg}]
+    return detail.map((d) => (d && typeof d === "object" && "msg" in d ? String((d as { msg: unknown }).msg) : String(d))).join("; ");
+  }
+  return detail ? JSON.stringify(detail) : `Request failed with status ${status}`;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  if (init.body && !headers.has("Content-Type") && typeof init.body === "string") {
-    headers.set("Content-Type", "application/json");
-  }
+  if (init.body && typeof init.body === "string" && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   headers.set("Accept", "application/json");
-
   let response: Response;
   try {
-    response = await fetch(path, {
-      ...init,
-      headers,
-      credentials: "include",
-    });
+    response = await fetch(path, { ...init, headers, credentials: "include" });
   } catch (cause) {
     throw new ApiError(0, "Cannot reach the Everstate service. Is the backend running?", cause);
   }
-
-  if (response.status === 401) {
-    window.dispatchEvent(new CustomEvent("everstate:unauthorized"));
-  }
-
-  const contentType = response.headers.get("content-type") || "";
-  const payload = contentType.includes("application/json")
-    ? await response.json().catch(() => null)
-    : await response.text().catch(() => "");
-
+  if (response.status === 401) window.dispatchEvent(new CustomEvent("everstate:unauthorized"));
+  const isJson = (response.headers.get("content-type") || "").includes("application/json");
+  const payload = isJson ? await response.json().catch(() => null) : await response.text().catch(() => "");
   if (!response.ok) {
-    const detail =
-      payload && typeof payload === "object" && "detail" in payload
-        ? (payload as Record<string, unknown>).detail
-        : payload;
-    const message =
-      typeof detail === "string"
-        ? detail
-        : detail
-          ? JSON.stringify(detail)
-          : `Request failed with status ${response.status}`;
-    throw new ApiError(response.status, message, detail);
+    const detail = payload && typeof payload === "object" && "detail" in payload ? (payload as { detail: unknown }).detail : payload;
+    throw new ApiError(response.status, describeDetail(detail, response.status), detail);
   }
-
   return payload as T;
 }
 
-function post<T>(path: string, body?: unknown): Promise<T> {
-  return request<T>(path, {
-    method: "POST",
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+const post = <T,>(path: string, body?: unknown) =>
+  request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
+const patch = <T,>(path: string, body: unknown) => request<T>(path, { method: "PATCH", body: JSON.stringify(body) });
+const del = <T,>(path: string) => request<T>(path, { method: "DELETE" });
+const enc = encodeURIComponent;
+
+export interface RememberInput {
+  scope: ScopeLevel;
+  scope_id?: string | null;
+  key: string;
+  content: string;
+  kind: MemoryKind;
+  confidence?: number;
+  session_id?: string | null;
+}
+
+export interface RecallInput {
+  query: string;
+  k?: number;
+  teams?: string[] | null;
+  agents?: string[] | null;
+  session_id?: string | null;
+  include_org?: boolean;
 }
 
 export const api = {
   auth: {
     config: () => request<AuthConfig>("/api/auth/config"),
-    me: () => request<{ email?: string; authenticated?: boolean }>("/api/auth/me"),
-    session: (idToken: string) => post<{ email?: string; status?: string }>("/api/auth/session", { idToken }),
-    logout: () => {
-      window.location.href = "/logout";
-    },
+    me: () => request<AuthMe>("/api/auth/me"),
+    session: (idToken: string, email?: string) => post<{ status: string; email: string }>("/api/auth/session", { idToken, email }),
+    logout: () => post<{ status: string }>("/api/auth/logout"),
   },
 
-  chat: {
-    interview: (body: { user_id: string; session_id: string; prompt: string }) =>
-      post<{ response?: string; [key: string]: unknown }>("/api/interview/query", body),
-    recall: (body: { user_id: string; session_id: string; prompt: string }) =>
-      post<{
-        response?: string;
-        source?: string;
-        latency_ms?: number;
-        recalled_memories?: unknown[];
-        [key: string]: unknown;
-      }>("/api/preference/query", body),
-    extract: (body: { user_id: string; intent_or_question?: string; limit?: number; include_random?: boolean }) =>
-      post<Record<string, unknown>>("/api/preference/extract_memories", body),
-    inject: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/preference/inject", body),
-    mcp: (tool_name: string, args: Record<string, unknown>) =>
-      post<Record<string, unknown>>("/api/mcp/execute", { tool_name, arguments: args }),
+  me: () => request<Me>("/api/v2/me"),
+  health: () => request<Health>("/api/v2/health"),
+  describe: () => request<Describe>("/api/v2/describe"),
+
+  memories: {
+    list: (query?: { scope?: ScopeLevel; scope_id?: string; status?: string; limit?: number }) =>
+      request<{ memories: Memory[] }>(withQuery("/api/v2/memories", query)),
+    remember: (body: RememberInput) =>
+      post<{ memory: Memory; requires_review: boolean; reason: string }>("/api/v2/memories", body),
+    history: (id: string) => request<{ versions: Memory[] }>(`/api/v2/memories/${enc(id)}/history`),
+    forget: (ids: string[]) =>
+      post<{ deleted: string[]; planes: Record<string, number>; incomplete: string[] }>("/api/v2/memories/delete", { ids }),
+    feedback: (memory_ids: string[], helpful: boolean) => post<{ updated: string[] }>("/api/v2/feedback", { memory_ids, helpful }),
+    export: () => request<{ format: string; memories: Array<Record<string, unknown>> }>("/api/v2/export"),
+    import: (memories: unknown[]) => post<ImportResult>("/api/v2/import", { memories }),
   },
 
-  capture: {
-    antigravitySessions: () => request<{ sessions?: AntigravitySession[] }>("/api/antigravity/sessions"),
-    antigravityTurns: (id: string) =>
-      request<{ turns?: Array<Record<string, unknown>> }>(`/api/antigravity/sessions/${encodeURIComponent(id)}/turns`),
-    ingestAntigravity: (body: { user_id: string; session_id: string }) =>
-      post<{ status?: string; turns_ingested?: number; detail?: string }>("/api/antigravity/ingest", body),
-    ingestTranscript: (body: { user_id: string; session_id: string; content: string; format?: string }) =>
-      post<{ status?: string; turns_ingested?: number; detail?: string }>("/api/telemetry/ingest_transcript", body),
-    lakehouseSessions: () => request<{ sessions?: LakehouseSession[] }>("/api/lakehouse/sessions"),
-    logs: (sessionId: string) =>
-      request<{ logs?: LogRecord[] }>(`/api/logs/${encodeURIComponent(sessionId)}`),
-    harvest: (body: {
-      user_id: string;
-      session_id?: string;
-      session_ids?: string[];
-      multi_session?: boolean;
-      session_type?: string;
-    }) => {
-      const endpoint = body.multi_session ? "/api/harvest/multi" : "/api/harvest";
-      return post<{
-        status?: string;
-        preferences_synced?: number;
-        sessions_processed?: number;
-        detail?: string;
-        [key: string]: unknown;
-      }>(endpoint, body);
-    },
-    promptTemplate: () => request<Record<string, unknown>>("/api/harvest/prompt-template"),
+  recall: (body: RecallInput) => post<RecallResponse>("/api/v2/recall", body),
+
+  proposals: {
+    list: () => request<{ proposals: Memory[] }>("/api/v2/proposals"),
+    promote: (ids: string[]) => post<{ promoted: Memory[]; skipped: string[] }>("/api/v2/proposals/promote", { ids }),
+    reject: (ids: string[], reason = "") => post<{ rejected: number }>("/api/v2/proposals/reject", { ids, reason }),
   },
 
-  memory: {
-    preferences: (userId: string) =>
-      request<{ preferences?: PreferenceRecord[] }>(`/api/spanner/preferences/${encodeURIComponent(userId)}`),
-    guardrails: (userId: string) =>
-      request<{ guardrails?: PreferenceRecord[] }>(`/api/spanner/guardrails/${encodeURIComponent(userId)}`),
-    summaries: (userId: string) =>
-      request<{ summaries?: Array<Record<string, unknown>> }>(`/api/spanner/summaries/${encodeURIComponent(userId)}`),
+  sessions: {
+    list: () => request<{ sessions: SessionSummary[] }>("/api/v2/sessions"),
+    events: (id: string) => request<{ events: ActivityEvent[] }>(`/api/v2/sessions/${enc(id)}/events`),
+    observe: (session_id: string, text: string, role: "user" | "assistant" | "tool" = "user") =>
+      post<{ event_id: string }>("/api/v2/observe", { session_id, text, role }),
+    importTranscript: (id: string, content: string, format: string) =>
+      post<{ session_id: string; turns: number; format: string }>(`/api/v2/sessions/${enc(id)}/import`, { content, format }),
+    remove: (id: string) => del<{ events: number; memories: number }>(`/api/v2/sessions/${enc(id)}`),
+    consolidate: (session_ids: string[], target: { scope: ScopeLevel; scope_id?: string | null }, min_confidence = 0.6) =>
+      post<ConsolidationResult>("/api/v2/consolidate", { session_ids, ...target, min_confidence }),
   },
 
-  studio: {
-    state: () => request<StudioState>("/api/studio/state"),
-    reset: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/reset", body),
-    seedDemo: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/seed-demo", body),
+  chat: (session_id: string, message: string, mode: "assistant" | "interview") =>
+    post<ChatResponse>("/api/v2/chat", { session_id, message, mode }),
 
-    sessions: (query?: Query) => request<{ sessions?: StudioSession[]; count?: number }>(withQuery("/api/studio/sessions", query)),
-    summarizeSession: (id: string, auto_stage_candidates = true) =>
-      post<Record<string, unknown>>(`/api/studio/sessions/${encodeURIComponent(id)}/summarize`, {
-        auto_stage_candidates,
-      }),
-    rateSession: (id: string, body: Record<string, unknown>) =>
-      post<Record<string, unknown>>(`/api/studio/sessions/${encodeURIComponent(id)}/helpfulness`, body),
+  teams: {
+    list: () => request<{ teams: Team[] }>("/api/v2/teams"),
+    create: (id: string, name: string) => post<{ team: Team }>("/api/v2/teams", { id, name }),
+    update: (id: string, body: { add_members?: string[]; remove_members?: string[]; add_admins?: string[]; remove_admins?: string[] }) =>
+      patch<{ team: Team }>(`/api/v2/teams/${enc(id)}`, body),
+    remove: (id: string) => del<{ deleted: boolean }>(`/api/v2/teams/${enc(id)}`),
+  },
 
-    tree: (query?: ScopeIds) =>
-      request<TreePayload>(
-        withQuery("/api/studio/tree", {
-          user_id: query?.user_id,
-          team_id: query?.team_id,
-          agent_id: query?.agent_id,
-        }),
-      ),
-    files: () => request<TreePayload>("/api/studio/files"),
-    stageFile: (body: Record<string, unknown>) => post<TreePayload>("/api/studio/files/stage", body),
-    commitFile: (commitId: string) =>
-      post<TreePayload>(`/api/studio/files/commit/${encodeURIComponent(commitId)}`),
-    discardFile: (commitId: string) =>
-      post<TreePayload>(`/api/studio/files/discard/${encodeURIComponent(commitId)}`),
-    commitAll: () => post<TreePayload>("/api/studio/files/commit-all"),
-    commitStaged: (staged_id: string) => post<TreePayload>("/api/studio/tree/commit", { staged_id }),
-    discardStaged: (body: { staged_id?: string; discard_all?: boolean }) =>
-      post<TreePayload>("/api/studio/tree/discard", body),
-    deleteNode: (body: Record<string, unknown>) =>
-      request<TreePayload>("/api/studio/tree/node", { method: "DELETE", body: JSON.stringify(body) }),
-    usefulness: (fileId: string, body: Record<string, unknown>) =>
-      post<Record<string, unknown>>(`/api/studio/files/${encodeURIComponent(fileId)}/usefulness`, body),
+  agents: {
+    list: () => request<{ agents: Agent[] }>("/api/v2/agents"),
+    create: (id: string, name: string, description: string) => post<{ agent: Agent }>("/api/v2/agents", { id, name, description }),
+    remove: (id: string) => del<{ deleted: boolean }>(`/api/v2/agents/${enc(id)}`),
+  },
 
-    upsertMemory: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/memories/upsert", body),
-    deleteMemory: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/memories/delete", body),
-    exportMemories: (query?: Record<string, string>) => request<Record<string, unknown>>(withQuery("/api/studio/memories/export", query)),
-    importMemories: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/memories/import", body),
+  apiKeys: {
+    list: () => request<{ keys: ApiKey[] }>("/api/v2/api-keys"),
+    create: (name: string) => post<{ key: ApiKey; secret: string }>("/api/v2/api-keys", { name }),
+    revoke: (id: string) => del<{ revoked: boolean }>(`/api/v2/api-keys/${enc(id)}`),
+  },
 
-    scopes: (query?: Record<string, string>) => request<Record<string, unknown>>(withQuery("/api/studio/scopes", query)),
-    promoteScope: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/scopes/promote", body),
-    consensus: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/scopes/consensus", body),
-    feedback: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/feedback", body),
-
-    evalCases: () => request<{ cases?: EvalCase[]; count?: number }>("/api/studio/eval/cases"),
-    generateEval: (body: { topic: string; count: number }) =>
-      post<{ generated_cases?: EvalCase[]; cases?: EvalCase[] }>("/api/studio/eval/generate", body),
-    runEval: (body: { alpha_quality_weight: number; config?: Record<string, unknown> }) =>
-      post<Scorecard>("/api/studio/eval/run", body),
-    retest: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/scenarios/retest", body),
-
-    evolve: (body: Record<string, unknown>) => post<EvolveResult>("/api/studio/evolve/run", body),
-    evolveArchive: () => request<EvolveResult>("/api/studio/evolve/archive"),
-    promoteChampion: (body: Record<string, unknown> = {}) => post<Record<string, unknown>>("/api/studio/evolve/promote", body),
-
-    syncStatus: () => request<Record<string, unknown>>("/api/studio/sync/status"),
-    syncPush: (body: ScopeIds) => post<Record<string, unknown>>("/api/studio/sync/push", body),
-
-    ingestConfig: () => request<{ config?: IngestConfig } & IngestConfig>("/api/studio/ingest/config"),
-    saveIngestConfig: (body: IngestConfig) => post<Record<string, unknown>>("/api/studio/ingest/config", body),
-    raw: (limit = 25) => request<Record<string, unknown>>(withQuery("/api/studio/ingest/raw", { limit })),
-    rawStreamUrl: (limit = 25) => withQuery("/api/studio/ingest/raw-stream", { limit }),
-    services: () => request<{ services?: IngestService[]; live_events?: Array<Record<string, unknown>> }>("/api/studio/ingest/services"),
-    upsertService: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/ingest/services", body),
-
-    categories: () => request<{ categories?: StudioCategory[]; count?: number }>("/api/studio/categories"),
-    upsertCategory: (body: Record<string, unknown>) => post<{ categories?: StudioCategory[] }>("/api/studio/categories", body),
-    deleteCategory: (id: string) =>
-      request<Record<string, unknown>>(`/api/studio/categories/${encodeURIComponent(id)}`, { method: "DELETE" }),
-
-    entities: (query?: Query) => request<{ entities?: StudioEntity[]; authenticated_email?: string }>(withQuery("/api/studio/entities", query)),
-    upsertEntity: (body: Record<string, unknown>) => post<{ entities?: StudioEntity[] }>("/api/studio/entities", body),
-    deleteEntity: (scopeType: string, scopeId: string) =>
-      request<{ entities?: StudioEntity[] }>(
-        `/api/studio/entities/${encodeURIComponent(scopeType)}/${encodeURIComponent(scopeId)}`,
-        { method: "DELETE" },
-      ),
-
-    extractors: () => request<{ extractors?: Extractor[] }>("/api/studio/extractors"),
-    upsertExtractor: (body: Record<string, unknown>) => post<{ extractors?: Extractor[] }>("/api/studio/extractors", body),
-    runExtractor: (id: string, body: Record<string, unknown>) =>
-      post<Record<string, unknown>>(`/api/studio/extractors/${encodeURIComponent(id)}/run`, body),
-    chatExtractor: (id: string, body: Record<string, unknown>) =>
-      post<Record<string, unknown>>(`/api/studio/extractors/${encodeURIComponent(id)}/chat`, body),
-
-    extractTrajectories: (body: Record<string, unknown>) =>
-      post<Record<string, unknown>>("/api/studio/trajectories/extract", body),
-
-    backend: () => request<BackendStatus>("/api/studio/backend"),
-    backendStatus: () => request<BackendStatus>("/api/studio/backend/status"),
-    testAgentWrite: (body: Record<string, unknown>) =>
-      post<Record<string, unknown>>("/api/studio/backend/test-agent-write", body),
-    rollback: (mutationId: string) =>
-      post<Record<string, unknown>>(`/api/studio/backend/mutations/${encodeURIComponent(mutationId)}/rollback`),
-    backendSync: () => post<Record<string, unknown>>("/api/studio/backend/sync"),
-
-    securityPolicies: () => request<{ policies?: SecurityPolicy[] }>("/api/studio/security/policies"),
-    upsertPolicy: (body: Record<string, unknown>) =>
-      post<{ policies?: SecurityPolicy[] }>("/api/studio/security/policies", body),
-    simulate: (body: Record<string, unknown>) => post<Record<string, unknown>>("/api/studio/security/simulate", body),
-
-    jobs: (query?: Query) => request<JobSnapshot>(withQuery("/api/studio/jobs", query)),
-    startJob: (body: Record<string, unknown>) => post<{ job?: JobRecord }>("/api/studio/jobs", body),
-    job: (id: string) => request<{ job?: JobRecord }>(`/api/studio/jobs/${encodeURIComponent(id)}`),
-    cancelJob: (id: string) => post<{ job?: JobRecord }>(`/api/studio/jobs/${encodeURIComponent(id)}/cancel`),
-    retryJob: (id: string) => post<{ job?: JobRecord }>(`/api/studio/jobs/${encodeURIComponent(id)}/retry`),
-    clearJobs: () => post<Record<string, unknown>>("/api/studio/jobs/clear"),
+  admin: {
+    reindex: () => post<{ indexed: number }>("/api/v2/admin/reindex"),
   },
 };
 
-export type Api = typeof api;
-export type { StagedCommit, MemoryRecord };

@@ -27,3 +27,12 @@ class DimensionMismatch(EverstateError):
 
 class LLMError(EverstateError):
     pass
+
+
+class Conflict(EverstateError):
+    """A conditional write lost a race or its precondition no longer holds
+    (e.g. promoting a proposal that was already promoted or rejected)."""
+
+
+class Forbidden(EverstateError):
+    """The authenticated principal may not perform this action on this scope."""

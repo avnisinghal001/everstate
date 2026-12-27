@@ -31,46 +31,17 @@ resource "google_service_account" "ui_sa" {
   depends_on = [google_project_service.required_apis]
 }
 
-resource "google_service_account" "interview_sa" {
-  account_id   = "everstate-interview-sa"
-  display_name = "Everstate everstate-interview runtime"
-  project      = var.project_id
-
-  depends_on = [google_project_service.required_apis]
-}
-
-resource "google_service_account" "preference_sa" {
-  account_id   = "everstate-recall-sa"
-  display_name = "Everstate everstate-recall runtime"
-  project      = var.project_id
-
-  depends_on = [google_project_service.required_apis]
-}
-
 locals {
-  # Project-level roles that have no narrower resource scope (Vertex AI, Cloud Trace, BigQuery jobs),
-  # plus everstate-console extras:
-  # - bigquery.dataEditor (project): everstate-console's studio telemetry calls create_dataset(exists_ok=True)
-  #   for `everstate_studio`, which needs bigquery.datasets.create at project level.
-  # - firebaseauth.admin: everstate-console mints Firebase session cookies with Identity Toolkit
-  #   projects.createSessionCookie (firebaseauth.users.createSession) and checks disabled/revoked
-  #   accounts with accounts:lookup (firebaseauth.users.get), both via ADC.
+  # Project-level roles for the single service identity:
+  # - aiplatform.user: Vertex AI embeddings and Gemini
+  # - cloudtrace.agent / monitoring.metricWriter: traces and Spanner client metrics
+  # - firebaseauth.admin: mint Firebase session cookies (createSessionCookie) and check
+  #   disabled/revoked accounts (accounts:lookup), both via ADC
   es_project_roles = {
-    "ui-aiplatform"         = { sa = google_service_account.ui_sa.email, role = "roles/aiplatform.user" }
-    "ui-cloudtrace"         = { sa = google_service_account.ui_sa.email, role = "roles/cloudtrace.agent" }
-    "ui-bq-jobuser"         = { sa = google_service_account.ui_sa.email, role = "roles/bigquery.jobUser" }
-    "ui-bq-dataeditor"      = { sa = google_service_account.ui_sa.email, role = "roles/bigquery.dataEditor" }
-    "ui-firebaseauth"       = { sa = google_service_account.ui_sa.email, role = "roles/firebaseauth.admin" }
-    "interview-aiplatform"  = { sa = google_service_account.interview_sa.email, role = "roles/aiplatform.user" }
-    "interview-cloudtrace"  = { sa = google_service_account.interview_sa.email, role = "roles/cloudtrace.agent" }
-    "interview-bq-jobuser"  = { sa = google_service_account.interview_sa.email, role = "roles/bigquery.jobUser" }
-    "preference-aiplatform" = { sa = google_service_account.preference_sa.email, role = "roles/aiplatform.user" }
-    "preference-cloudtrace" = { sa = google_service_account.preference_sa.email, role = "roles/cloudtrace.agent" }
-    "preference-bq-jobuser" = { sa = google_service_account.preference_sa.email, role = "roles/bigquery.jobUser" }
-    # Spanner client-side metrics (google-cloud-spanner) export to Cloud Monitoring and fail with
-    # `monitoring.timeSeries.create denied` without this role.
-    "ui-metricwriter"         = { sa = google_service_account.ui_sa.email, role = "roles/monitoring.metricWriter" }
-    "preference-metricwriter" = { sa = google_service_account.preference_sa.email, role = "roles/monitoring.metricWriter" }
+    "ui-aiplatform"   = { sa = google_service_account.ui_sa.email, role = "roles/aiplatform.user" }
+    "ui-cloudtrace"   = { sa = google_service_account.ui_sa.email, role = "roles/cloudtrace.agent" }
+    "ui-firebaseauth" = { sa = google_service_account.ui_sa.email, role = "roles/firebaseauth.admin" }
+    "ui-metricwriter" = { sa = google_service_account.ui_sa.email, role = "roles/monitoring.metricWriter" }
   }
 }
 
@@ -82,24 +53,10 @@ resource "google_project_iam_member" "es_project_roles" {
   member  = "serviceAccount:${each.value.sa}"
 }
 
-# The agents only read/write the ADK telemetry dataset (agent_logs / session_summaries).
-resource "google_bigquery_dataset_iam_member" "agent_telemetry_editors" {
-  for_each = {
-    interview  = google_service_account.interview_sa.email
-    preference = google_service_account.preference_sa.email
-  }
-
-  project    = var.project_id
-  dataset_id = google_bigquery_dataset.agent_telemetry.dataset_id
-  role       = "roles/bigquery.dataEditor"
-  member     = "serviceAccount:${each.value}"
-}
-
-# Spanner memory store: database-scoped, only for the services that use SpannerPreferenceClient.
+# Spanner: database-scoped access for the Everstate service only.
 resource "google_spanner_database_iam_member" "memory_db_users" {
   for_each = {
-    ui         = google_service_account.ui_sa.email
-    preference = google_service_account.preference_sa.email
+    ui = google_service_account.ui_sa.email
   }
 
   project  = var.project_id

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Mapping, Sequence
 
-from everstate.domain import AdapterUnavailable, LLMError
+from everstate.domain import AdapterUnavailable, ConfigurationError, LLMError
 from everstate.ports import EmbedTask, Finding, LLMRequest, LLMResponse
 from everstate.vectors import normalize
 
@@ -104,9 +104,14 @@ def build_embedder(settings: Any, ctx: Any) -> VertexEmbedder:
     return VertexEmbedder(_client(settings, ctx), emb.model or "gemini-embedding-001", emb.dimensions, emb.batch_size)
 
 
+def _model(settings: Any) -> str:
+    if not settings.llm_settings.model:
+        raise ConfigurationError("set EVERSTATE_LLM_MODEL to a Gemini model id available in your Vertex AI location")
+    return settings.llm_settings.model
+
+
 def build_llm(settings: Any, ctx: Any) -> GeminiLLM:
-    llm = settings.llm_settings
-    return GeminiLLM(_client(settings, ctx), llm.model, llm.temperature)
+    return GeminiLLM(_client(settings, ctx), _model(settings), settings.llm_settings.temperature)
 
 
 class GeminiSearchResearcher:
@@ -143,4 +148,4 @@ class GeminiSearchResearcher:
 
 
 def build_researcher(settings: Any, ctx: Any) -> GeminiSearchResearcher:
-    return GeminiSearchResearcher(_client(settings, ctx), settings.llm_settings.model)
+    return GeminiSearchResearcher(_client(settings, ctx), _model(settings))

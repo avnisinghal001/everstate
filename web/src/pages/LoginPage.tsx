@@ -23,7 +23,7 @@ export function LoginPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const { toast } = useToast();
-  const { setEmail } = useWorkspace();
+  const { refreshMe } = useWorkspace();
   const [config, setConfig] = useState<AuthConfig | null>(null);
   const [loading, setLoading] = useState<"google" | "dev" | null>(null);
   const [error, setError] = useState<string | null>(
@@ -40,14 +40,7 @@ export function LoginPage() {
   }, []);
 
   const complete = async (result: { email?: string }) => {
-    if (result?.email) {
-      setEmail(result.email);
-      try {
-        sessionStorage.setItem("everstate_user_email", result.email);
-      } catch {
-        /* noop */
-      }
-    }
+    await refreshMe();
     toast("success", "Signed in", result?.email ? `Welcome, ${result.email}` : undefined);
     navigate("/", { replace: true });
   };
@@ -85,11 +78,8 @@ export function LoginPage() {
     setLoading("dev");
     setError(null);
     try {
-      const result = await api.auth.session(LOCAL_DEV_LOGIN_TOKEN);
-      if (identifier?.trim() && result?.email) {
-        setEmail(identifier.trim());
-      }
-      await complete({ email: identifier?.trim() || result?.email });
+      const result = await api.auth.session(LOCAL_DEV_LOGIN_TOKEN, identifier?.trim() || undefined);
+      await complete(result);
     } catch (cause) {
       const message = cause instanceof ApiError ? cause.message : "Developer sign-in failed.";
       setError(message);
@@ -98,10 +88,8 @@ export function LoginPage() {
     }
   };
 
-  const googleAvailable = Boolean(config?.apiKey && config.apiKey !== "your_firebase_api_key_here");
-  const domainList = Array.isArray(config?.allowedEmailDomains)
-    ? config.allowedEmailDomains
-    : String(config?.allowedEmailDomains ?? "")
+  const googleAvailable = Boolean(config?.firebaseEnabled);
+  const domainList = String(config?.allowedEmailDomains ?? "")
         .split(",")
         .map((domain) => domain.trim())
         .filter(Boolean);
@@ -165,33 +153,33 @@ export function LoginPage() {
 
         <div>
           <h1>
-            Memory that learns while your agents <em>sleep.</em>
+            Memory your agents <em>earn</em>, and you approve.
           </h1>
           <p className="lede">
-            Everstate captures what your agents see and do, consolidates it overnight into reviewable memories, and serves
-            them back in milliseconds — with no model call at recall time.
+            Everstate records what your agents see and do, turns finished sessions into memory proposals that quote your
+            own words, and recalls what you approved, with the reason each memory was chosen.
           </p>
           <div className="login-steps">
             <div className="login-step">
-              <b>01 · Day</b>
+              <b>01 · During the session</b>
               <strong>Capture</strong>
               <span>Chats, tool calls and sessions stream into an activity log.</span>
             </div>
             <div className="login-step">
-              <b>02 · Night</b>
-              <strong>Dream cycle</strong>
-              <span>Gemini distills noise into durable, scoped memories.</span>
+              <b>02 · After the session</b>
+              <strong>Consolidate</strong>
+              <span>A model proposes durable, scoped memories; you review them.</span>
             </div>
             <div className="login-step">
               <b>03 · Always</b>
               <strong>Recall</strong>
-              <span>Vector search answers in under 10 ms.</span>
+              <span>Ranked, scope-aware results with a full explanation.</span>
             </div>
           </div>
         </div>
 
         <div className="login-foot">
-          <span>Spanner · BigQuery · Gemini · Cloud Run</span>
+          <span>Spanner · Redis · Gemini · Cloud Run</span>
           <span>Scoped by org → team → agent → user</span>
         </div>
       </section>
@@ -228,7 +216,7 @@ export function LoginPage() {
           {config?.isLocalDev ? (
             <>
               <div className="divider-label">or</div>
-              <Field label="Local identity" hint="Stored as the active user scope. Leave blank for the default developer identity.">
+              <Field label="Local identity" hint="Off Cloud Run only. Sign in as any email to try isolation between users; blank uses developer@example.com.">
                 <Input
                   value={email}
                   onChange={(event) => setEmailInput(event.target.value)}
@@ -254,7 +242,7 @@ export function LoginPage() {
             <span>
               Allowed: <strong>{domains}</strong>
             </span>
-            <span className="mono">v1.0</span>
+            <span className="mono">v2.0</span>
           </div>
         </div>
       </section>
